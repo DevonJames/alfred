@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alfred // memory</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+    <style>
+      :root { --bg:#0b0f14; --fg:#e8eef5; --muted:#8b9bb0; --line:#1c2733; --mint:#3dffc4; }
+      * { box-sizing: border-box; }
+      body { margin:0; font-family:"IBM Plex Mono", ui-monospace, monospace; background: radial-gradient(900px 500px at 10% -10%, #163049 0%, transparent 55%), var(--bg); color:var(--fg); padding:2rem 1.25rem 3rem; }
+      main { width:min(46rem, 100%); margin:0 auto; }
+      h1, h2 { font-family:Syne, sans-serif; font-weight:800; letter-spacing:.04em; }
+      h1 { margin:0 0 .25rem; }
+      h2 { font-size:1rem; margin:2rem 0 .4rem; }
+      .sub, p { color:var(--muted); font-size:.8rem; line-height:1.45; }
+      label.choice { display:block; margin:.7rem 0; padding:.8rem .9rem; border:1px solid var(--line); cursor:pointer; }
+      label.choice:has(input:checked) { border-color:var(--mint); }
+      .kind { color:var(--mint); font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; }
+      input, button { font: inherit; color: inherit; }
+      button, select { background:#101820; border:1px solid var(--line); padding:.45rem .7rem; }
+      form.row { display:flex; gap:.5rem; margin:.6rem 0 1rem; }
+      form.row input { flex:1; background:#101820; border:1px solid var(--line); padding:.45rem .7rem; }
+      .source { border-top:1px solid var(--line); padding:.7rem 0; }
+      .checks { display:flex; flex-wrap:wrap; gap:.6rem 1rem; margin-top:.4rem; }
+      .status { min-height:1.2rem; color:var(--mint); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Memory</h1>
+      <p class="sub">Embedding model and which project each automatic ingest source belongs to. OpenAI is the default. Switching models does not delete the graph.</p>
+      <p id="status" class="status"></p>
+
+      <h2>Embedding model</h2>
+      <label class="choice">
+        <input type="radio" name="embed" value="openai" checked />
+        <span class="kind">OpenAI</span><br />
+        text-embedding-3-small. This is the default and the vectors Talk searches today.
+      </label>
+      <label class="choice">
+        <input type="radio" name="embed" value="xai" />
+        <span class="kind">xAI</span><br />
+        model v1. A different vector space. Existing OpenAI vectors cannot be searched until Alfred embeds the library again.
+      </label>
+
+      <h2>Projects</h2>
+      <p>A file can sit in more than one project. All means every chat may use it, including chats set to None.</p>
+      <form id="new-project" class="row">
+        <input id="project-name" placeholder="Project name" />
+        <button type="submit">Add project</button>
+      </form>
+      <div id="projects"></div>
+
+      <h2>Docs folders</h2>
+      <div id="docs"></div>
+      <h2>Notes inbox</h2>
+      <div id="notes"></div>
+    </main>
+    <script>
+      const statusEl = document.querySelector("#status");
+      let state = null;
+
+      function say(text) { statusEl.textContent = text || ""; }
+
+      function projectChoices(selected) {
+        const boxes = [{ id: "all", name: "All" }, ...(state.projects || [])];
+        return boxes.map((project) => {
+          const on = (selected || []).includes(project.id);
+          return `<label><input type="checkbox" value="${project.id}" ${on ? "checked" : ""}/> ${project.name}</label>`;
+        }).join("");
+      }
+
+      function renderSources(el, kind, rows) {
+        el.innerHTML = rows.length ? rows.map((row) => `
+          <div class="source" data-kind="${kind}" data-id="${row.id}">
+            <strong>${row.label}</strong>
+            <div class="checks">${projectChoices(row.projectIds)}</div>
+          </div>
+        `).join("") : `<p>None registered.</p>`;
+        for (const box of el.querySelectorAll("input")) {
+          box.addEventListener("change", () => saveSource(box.closest(".source")));
+        }
+      }
+
+      function render() {
+        for (const input of document.querySelectorAll('input[name="embed"]')) {
+          input.checked = input.value === state.embeddingProvider;
+        }
+        document.querySelector("#projects").innerHTML = (state.projects || []).map((p) => `<div>${p.name}</div>`).join("") || "<p>No projects yet.</p>";
+        renderSources(document.querySelector("#docs"), "docs", state.docs || []);
+        renderSources(document.querySelector("#notes"), "notes", state.notes || []);
+      }
+
+      async function saveSource(node) {
+        const projectIds = [...node.querySelectorAll("input:checked")].map((input) => input.value);
+        say("Saving…");
+        const res = await fetch("/settings/memory/source", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: node.dataset.kind, id: node.dataset.id, projectIds }),
+        });
+        say(res.ok ? "Saved. The next ingest updates membership." : "Could not save that source.");
+      }
+
+      async function load() {
+        const res = await fetch("/settings/memory/state");
+        state = await res.json();
+        render();
+      }
+
+      for (const input of document.querySelectorAll('input[name="embed"]')) {
+        input.addEventListener("change", async () => {
+          if (!input.checked) return;
+          const previous = state.embeddingProvider || "openai";
+          if (input.value === previous) return;
+          const probe = await fetch("/settings/memory/embedding", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ provider: input.value }),
+          });
+          const body = await probe.json().catch(() => ({}));
+          const message = body.message || "Switching embedding models means the current vectors cannot be searched until Alfred embeds the library again. Full-text search and the graph keep working.";
+          if (!window.confirm(message)) {
+            for (const other of document.querySelectorAll('input[name="embed"]')) other.checked = other.value === previous;
+            return;
+          }
+          const saved = await fetch("/settings/memory/embedding", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ provider: input.value, confirm: true }),
+          });
+          if (!saved.ok) {
+            say("The embedding model was not changed.");
+            for (const other of document.querySelectorAll('input[name="embed"]')) other.checked = other.value === previous;
+            return;
+          }
+          state.embeddingProvider = input.value;
+          say("Embedding model saved. Alfred is embedding passages again in the background.");
+        });
+      }
+
+      document.querySelector("#new-project").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const name = document.querySelector("#project-name").value.trim();
+        if (!name) return;
+        const res = await fetch("/settings/memory/projects", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        if (!res.ok) { say("Could not add that project."); return; }
+        document.querySelector("#project-name").value = "";
+        await load();
+        say("Project added.");
+      });
+
+      load().catch(() => say("Could not load memory settings."));
+    </script>
+  </body>
+</html>

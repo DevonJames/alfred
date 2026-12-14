@@ -10,6 +10,7 @@ import { ElevenLabsClient } from "@elevenlabs/elevenlabs-js";
 import { config as loadEnv } from "dotenv";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { demoAsrKeywords, demoCompanion, demoEngineName } from "./lib/demo-companion.js";
 
 loadEnv({ path: resolve(process.cwd(), "../../.env") });
 loadEnv();
@@ -40,10 +41,17 @@ async function main(): Promise<void> {
     );
   }
 
-  const voiceId = process.env.ELEVENLABS_VOICE_ID?.trim() || DEFAULT_VOICE_ID;
+  const companion = demoCompanion();
+  const configuredVoice = process.env.ELEVENLABS_VOICE_ID?.trim();
+  if (companion && (!configuredVoice || configuredVoice === DEFAULT_VOICE_ID)) {
+    throw new Error(
+      "Set ELEVENLABS_VOICE_ID to this companion's voice. Do not use Alfred's default voice.",
+    );
+  }
+  const voiceId = configuredVoice || DEFAULT_VOICE_ID;
   const elevenlabs = new ElevenLabsClient({ apiKey });
   const engine = await elevenlabs.speechEngine.create({
-    name: "Alfred live2",
+    name: demoEngineName(companion),
     speechEngine: { wsUrl },
     tts: {
       // eleven_flash_v2_5 crashes Speech Engine create with an ElevenLabs 500.
@@ -53,7 +61,7 @@ async function main(): Promise<void> {
     },
     asr: {
       provider: "scribe_realtime",
-      keywords: ["Alfred"],
+      keywords: demoAsrKeywords(companion),
     },
     turn: {
       turnEagerness: "patient",

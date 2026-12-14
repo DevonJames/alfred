@@ -8,12 +8,15 @@ import type {
   ProviderHealth,
   ProviderManifest,
 } from "@alfred/contracts";
+import { chatModelById } from "@alfred/contracts";
 import OpenAI from "openai";
 
 export const OPENAI_TERRA_PROVIDER_ID = "llm.openai.terra";
 
 export interface OpenAiResponsesOptions {
   apiKey: string;
+  /** Used when the request does not name an OpenAI catalog model. */
+  defaultModel?: string;
   /** Inject stream factory for tests (no network). */
   streamFactory?: (request: LlmGenerateRequest) => AsyncIterable<LlmStreamChunk>;
 }
@@ -68,10 +71,16 @@ export class OpenAiResponsesLLMProvider implements LLMProvider {
       return;
     }
 
-    const preset = request.modelPreset ?? "conversational";
-    const mapped = PRESET_MODELS[preset];
-    const model = mapped.model;
-    const effort = request.reasoningEffort ?? mapped.effort;
+    const mapped = resolveRequestModel(request);
+    const requested = chatModelById(request.model);
+    const configured = chatModelById(this.options.defaultModel);
+    const model =
+      requested?.provider === "openai"
+        ? requested.id
+        : configured?.provider === "openai"
+          ? configured.id
+          : mapped.model;
+    const effort = mapped.effort;
 
     try {
       // Responses API streaming — shape may evolve; keep translation local.
@@ -151,6 +160,18 @@ export function resolvePreset(preset: LlmModelPreset): {
   effort: LlmReasoningEffort;
 } {
   return PRESET_MODELS[preset];
+}
+
+export function resolveRequestModel(request: Pick<LlmGenerateRequest, "model" | "modelPreset" | "reasoningEffort">): {
+  model: string;
+  effort: LlmReasoningEffort;
+} {
+  const preset = resolvePreset(request.modelPreset ?? "conversational");
+  const catalog = chatModelById(request.model);
+  return {
+    model: catalog?.provider === "openai" ? catalog.id : preset.model,
+    effort: request.reasoningEffort ?? preset.effort,
+  };
 }
 
 export function mapResponsesEvent(event: Record<string, unknown>): LlmStreamChunk | undefined {

@@ -5,8 +5,19 @@ import {
   resolveLiveKitRoomName,
   robotLiveRoomName,
   shouldDispatchLiveAgent,
+  tokenStackForRequest,
   usesSharedRobotRoom,
 } from "./livekit-token.js";
+
+describe("tokenStackForRequest", () => {
+  it("lets Talk LIVE open GPT-Live without changing the saved voice", () => {
+    expect(tokenStackForRequest("live", "cascade")).toBe("live");
+    expect(tokenStackForRequest("live", "live2")).toBe("live");
+    expect(tokenStackForRequest(undefined, "cascade")).toBe("cascade");
+    expect(tokenStackForRequest(undefined, "live2")).toBe("live2");
+    expect(tokenStackForRequest(null, "live")).toBe("live");
+  });
+});
 
 describe("liveKitIdentityPrefix", () => {
   it("maps robot aliases to alfred-robot", () => {
@@ -24,6 +35,12 @@ describe("liveKitIdentityPrefix", () => {
     expect(liveKitIdentityPrefix("fitnessally-web")).toBe("alfred-fitness");
     expect(liveKitIdentityPrefix("fitnessally-ios")).toBe("alfred-fitness");
     expect(shouldDispatchLiveAgent("fitnessally-ios")).toBe(true);
+  });
+
+  it("maps Helmsman clients onto alfred-finance", () => {
+    expect(liveKitIdentityPrefix("finance-web")).toBe("alfred-finance");
+    expect(liveKitIdentityPrefix("finance-ios")).toBe("alfred-finance");
+    expect(shouldDispatchLiveAgent("finance-web")).toBe(true);
   });
 });
 

@@ -1,4 +1,4 @@
-export { archiveNoteName, addXSource, findXSource, loadXSources, removeXSource, saveXSources, setXSourceBriefDid } from "./sources.js";
+export { archiveNoteName, addXSource, findXSource, loadXSources, removeXSource, saveXSources, setXSourceBriefDid, setXSourceProjects } from "./sources.js";
 export {
   archiveDisplayUrl,
   canonicalizeInboxUrl,

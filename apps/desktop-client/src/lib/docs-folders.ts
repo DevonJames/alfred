@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import {
   addDocsSource,
@@ -7,11 +8,13 @@ import {
   loadDocsLedger,
   loadDocsSources,
   removeDocsSource,
+  renameDocsFolderLabel,
   speechFromDocsRun,
+  type DocsFolderRenameResult,
   type DocsIngestRunResult,
   type DocsSource,
 } from "@alfred/memory";
-import { activeProfileId } from "./oip-memory.js";
+import { activeProfileId, oipForProfile } from "./oip-memory.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +54,8 @@ export async function listWatchedDocsFolders(profileId = activeProfileId()): Pro
   for (const source of sources) {
     folders.push(await rowForSource(source, ledger));
   }
+  // Newest registrations first so a just-added folder is visible after navigation.
+  folders.reverse();
   return { schedule: docsIngestSchedule(), folders };
 }
 
@@ -108,9 +113,31 @@ export async function addWatchedDocsFolder(opts: {
   if (!(await isDirectory(dir))) {
     throw new Error(`Not a directory: ${dir}`);
   }
+  const existing = (await loadDocsSources(profileId)).find(
+    (s) => s.path === path.resolve(dir),
+  );
+  if (existing && existing.label !== label) {
+    const renamed = await renameDocsFolderLabel({
+      id: existing.id,
+      label,
+      profileId,
+      provider: oipForProfile(profileId),
+    });
+    if (opts.ingest === false) return { source: renamed.source };
+    const run = await ingestDocsFolders({
+      profileId,
+      path: renamed.source.path,
+      provider: oipForProfile(profileId),
+    });
+    return { source: renamed.source, run: summarizeDocsRun(run) };
+  }
   const source = await addDocsSource(profileId, { path: dir, label });
   if (opts.ingest === false) return { source };
-  const run = await ingestDocsFolders({ profileId, path: source.path });
+  const run = await ingestDocsFolders({
+    profileId,
+    path: source.path,
+    provider: oipForProfile(profileId),
+  });
   return { source, run: summarizeDocsRun(run) };
 }
 
@@ -133,8 +160,28 @@ export async function scanWatchedDocsFolder(
     sources.find((s) => s.path === pathOrId) ??
     sources.find((s) => s.label === pathOrId);
   if (!source) throw new Error(`No watched folder matching "${pathOrId}"`);
-  const run = await ingestDocsFolders({ profileId, path: source.path });
+  const run = await ingestDocsFolders({
+    profileId,
+    path: source.path,
+    provider: oipForProfile(profileId),
+  });
   return { source, run: summarizeDocsRun(run) };
+}
+
+export async function renameWatchedDocsFolder(opts: {
+  id: string;
+  label: string;
+  profileId?: string;
+}): Promise<DocsFolderRenameResult> {
+  const profileId = opts.profileId ?? activeProfileId();
+  const label = opts.label.trim();
+  if (!label) throw new Error("Label is required");
+  return renameDocsFolderLabel({
+    id: opts.id,
+    label,
+    profileId,
+    provider: oipForProfile(profileId),
+  });
 }
 
 export async function pickLocalMarkdownFolder(): Promise<
@@ -146,11 +193,30 @@ export async function pickLocalMarkdownFolder(): Promise<
   try {
     const { stdout } = await execFileAsync("osascript", [
       "-e",
-      'POSIX path of (choose folder with prompt "Choose a folder of .md, .txt, .rtf, or .pdf files for Alfred to scan")',
+      'POSIX path of (choose folder with prompt "Choose a folder of .md, .txt, .rtf, .rtfd, .pdf, .docx, or .epub files for Alfred to scan")',
     ]);
     const picked = stdout.trim().replace(/\/$/, "");
     if (!picked) return { ok: false, reason: "cancelled" };
     return { ok: true, path: picked };
+  } catch {
+    return { ok: false, reason: "cancelled" };
+  }
+}
+
+export async function pickLocalIngestFile(): Promise<
+  { ok: true; path: string; filename: string } | { ok: false; reason: "cancelled" | "unsupported" }
+> {
+  if (process.platform !== "darwin") {
+    return { ok: false, reason: "unsupported" };
+  }
+  try {
+    const { stdout } = await execFileAsync("osascript", [
+      "-e",
+      'POSIX path of (choose file with prompt "Choose a file for Alfred to ingest")',
+    ]);
+    const picked = stdout.trim().replace(/\/$/, "");
+    if (!picked) return { ok: false, reason: "cancelled" };
+    return { ok: true, path: picked, filename: path.basename(picked) };
   } catch {
     return { ok: false, reason: "cancelled" };
   }

@@ -71,6 +71,7 @@ export {
 } from "./provider.js";
 export { retrieveMemories, toNormalized } from "./retrieval.js";
 export {
+  clearSelfEntityCache,
   detectRelationshipIntents,
   findSelfEntity,
   relationshipRecallHits,

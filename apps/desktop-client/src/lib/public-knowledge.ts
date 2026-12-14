@@ -4,6 +4,7 @@
  */
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { desktopDataFile } from "./data-root.js";
 import { createHash } from "node:crypto";
 import { fetchNewsHeadlines, NEWS_SOURCE_OPTIONS, type NewsHeadline } from "@alfred/briefing";
 
@@ -28,7 +29,7 @@ const DISCLAIMER =
 function storePath(): string {
   const override = process.env.ALFRED_PUBLIC_KNOWLEDGE_PATH;
   if (override) return resolve(override);
-  return resolve(process.cwd(), "../../data/desktop-client/public-knowledge.json");
+  return desktopDataFile("public-knowledge.json");
 }
 
 async function loadStore(): Promise<StoreFile> {

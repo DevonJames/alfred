@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { formatPhotoContext, parseNoteSummary, splitTranscriptForSummary } from "./summarization.js";
+import {
+  buildExpandPrompt,
+  formatPhotoContext,
+  parseNoteSummary,
+  splitTranscriptForSummary,
+} from "./summarization.js";
 
 describe("parseNoteSummary", () => {
   it("extracts alfred-home metadata from a JSON blob", () => {
@@ -48,5 +53,22 @@ Here you go:
     expect(context).toContain("1:34");
     expect(context).toContain("Q3 pricing change ships Friday");
     expect(context).toContain("Devon");
+  });
+
+  it("asks for a longer companion summary and keeps the brief intact", () => {
+    const prompt = buildExpandPrompt({
+      text: "We walked the kitchen and measured the pantry.",
+      noteType: "meeting",
+      participants: ["Devon"],
+      briefSummary: "Walked the kitchen.",
+      briefTakeaways: ["New appliances"],
+    });
+    expect(prompt).toContain("Brief summary:\nWalked the kitchen.");
+    expect(prompt).toContain("Brief takeaways:\n- New appliances");
+    expect(prompt).toContain("Those stay on the note as the default Brief view");
+    expect(prompt).toContain("3-6 short paragraphs");
+    expect(prompt).toContain("8-15 specific points");
+    expect(prompt).toContain("We walked the kitchen and measured the pantry.");
+    expect(prompt).not.toContain("2-3 sentences max");
   });
 });

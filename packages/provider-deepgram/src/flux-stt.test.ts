@@ -43,4 +43,17 @@ describe("mapFluxMessage", () => {
   it("ignores Connected envelopes", () => {
     expect(mapFluxMessage({ type: "Connected" })).toEqual([]);
   });
+
+  it("keeps Flux fatal error code and description", () => {
+    expect(
+      mapFluxMessage({
+        type: "Error",
+        code: "CLIENT_MESSAGE_TIMEOUT",
+        description: "No audio received",
+      })[0],
+    ).toMatchObject({
+      type: "error",
+      error: "CLIENT_MESSAGE_TIMEOUT: No audio received",
+    });
+  });
 });

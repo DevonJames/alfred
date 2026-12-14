@@ -50,6 +50,19 @@ export async function openaiEmbedTexts(
     onProgress?: (p: EmbedBatchProgress) => void | Promise<void>;
   },
 ): Promise<number[][]> {
+  const { isLocalOnly } = await import("@alfred/core");
+  if (isLocalOnly()) {
+    const { localEmbedTexts } = await import("@alfred/provider-local");
+    const vectors = await localEmbedTexts(texts);
+    opts?.onProgress?.({
+      phase: "embed",
+      label: "Local embeddings",
+      current: texts.length,
+      total: texts.length,
+      percent: 100,
+    });
+    return vectors;
+  }
   const apiKey = opts?.apiKey ?? requireOpenAiApiKey();
   const model = opts?.model ?? embeddingModelFromEnv();
   const batchSize = Math.max(1, Math.min(opts?.batchSize ?? 128, 2048));

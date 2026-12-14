@@ -5,8 +5,12 @@
 
 import { Hono } from "hono";
 import {
+  formatFinanceFocusPrompt,
+  formatFinancePlanPrompt,
   formatFitnessFocusPrompt,
+  loadCurrentFinanceDayPlan,
   loadCurrentFitnessDayPlan,
+  readFinanceFocus,
   readFitnessFocus,
   speakFitnessPlan,
 } from "@alfred/briefing";
@@ -19,6 +23,7 @@ import {
 } from "../lib/text-session.js";
 import { formatTalkFocusSystem, readTalkFocus } from "@alfred/memory";
 import { requireSidecarOrDevice } from "../middleware/sidecar-or-device.js";
+import { loadDesktopSettings, normalizeChatScope } from "../lib/desktop-settings.js";
 import { isSidecarMode } from "../lib/sidecar-mode.js";
 import type { DeviceRecord } from "../lib/device-store.js";
 
@@ -39,6 +44,7 @@ type TurnBody = {
   interrupt?: boolean;
   deviceToken?: string;
   stream?: boolean;
+  memoryScope?: { projectId?: string; mode?: "global" | "none" };
 };
 
 function extrasToString(extras: TurnBody["systemExtras"]): string | undefined {
@@ -54,24 +60,34 @@ function extrasToString(extras: TurnBody["systemExtras"]): string | undefined {
   }
 }
 
-async function fitnessTurnContext(
+async function productTurnContext(
   device: { id?: string; deviceType?: string | null } | undefined,
   clientExtras: string | undefined,
 ): Promise<string | undefined> {
   const blocks: string[] = [];
-  if (device?.id && device.deviceType?.startsWith("fitnessally")) {
-    const focus = await readFitnessFocus(device.id);
-    if (focus) blocks.push(formatFitnessFocusPrompt(focus.card));
-  }
   const timezone =
     process.env.BRIEFING_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = new Date();
-  const plan = await loadCurrentFitnessDayPlan(now, timezone);
-  const spoken = speakFitnessPlan(plan, now, timezone);
-  if (!spoken.startsWith("I don't")) {
-    blocks.push(
-      `Today's FitnessAlly plan. Use this only when the user asks what they are eating or training. Do not invent meals or workouts. ${spoken}`,
-    );
+  if (device?.deviceType?.startsWith("finance")) {
+    if (device.id) {
+      const focus = await readFinanceFocus(device.id);
+      if (focus) blocks.push(formatFinanceFocusPrompt(focus.card));
+    }
+    const plan = await loadCurrentFinanceDayPlan(now, timezone);
+    const spoken = formatFinancePlanPrompt(plan, now, timezone);
+    if (!spoken.startsWith("I don't")) blocks.push(spoken);
+  } else {
+    if (device?.id && device.deviceType?.startsWith("fitnessally")) {
+      const focus = await readFitnessFocus(device.id);
+      if (focus) blocks.push(formatFitnessFocusPrompt(focus.card));
+    }
+    const plan = await loadCurrentFitnessDayPlan(now, timezone);
+    const spoken = speakFitnessPlan(plan, now, timezone);
+    if (!spoken.startsWith("I don't")) {
+      blocks.push(
+        `Today's FitnessAlly plan. Use this only when the user asks what they are eating or training. Do not invent meals or workouts. ${spoken}`,
+      );
+    }
   }
   if (clientExtras) blocks.push(clientExtras);
   const talkFocus = await readTalkFocus();
@@ -113,7 +129,7 @@ conversationRouter.post("/turn", async (c) => {
   }
 
   const parts = sessionParts(body);
-  const extraSystem = await fitnessTurnContext(c.get("device"), extrasToString(body.systemExtras));
+  const extraSystem = await productTurnContext(c.get("device"), extrasToString(body.systemExtras));
   const imageDataUrls = [
     ...(body.imageDataUrls ?? []),
     ...(body.imageDataUrl ? [body.imageDataUrl] : []),
@@ -132,6 +148,7 @@ conversationRouter.post("/turn", async (c) => {
         text,
         extraSystem,
         imageDataUrls: imageDataUrls.length ? imageDataUrls : undefined,
+        memoryScope: normalizeChatScope(body.memoryScope ?? (await loadDesktopSettings()).chatMemoryScope),
       });
       const snap = session.snapshot();
       return c.json({
@@ -154,6 +171,7 @@ conversationRouter.post("/turn", async (c) => {
             text,
             extraSystem,
             imageDataUrls: imageDataUrls.length ? imageDataUrls : undefined,
+            memoryScope: normalizeChatScope(body.memoryScope ?? (await loadDesktopSettings()).chatMemoryScope),
             onToken: (delta) => write({ type: "token", text: delta }),
           });
           const snap = session.snapshot();

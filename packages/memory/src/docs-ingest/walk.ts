@@ -11,6 +11,16 @@ export interface WalkedMarkdown {
 
 export async function walkMarkdownFiles(root: string): Promise<WalkedMarkdown[]> {
   const resolved = path.resolve(root);
+  if (docsFileKindFromPath(resolved) === "rtfd") {
+    try {
+      const info = await stat(resolved);
+      if (info.isDirectory() || info.isFile()) {
+        return [{ absPath: resolved, relPath: path.basename(resolved) }];
+      }
+    } catch {
+      return [];
+    }
+  }
   const out: WalkedMarkdown[] = [];
   await walk(resolved, resolved, out);
   out.sort((a, b) => a.relPath.localeCompare(b.relPath));
@@ -28,6 +38,14 @@ async function walk(root: string, dir: string, out: WalkedMarkdown[]): Promise<v
     const abs = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+      // Apple RTFD is a document package (a folder that should be ingested as one file).
+      if (docsFileKindFromPath(entry.name) === "rtfd") {
+        out.push({
+          absPath: abs,
+          relPath: path.relative(root, abs).split(path.sep).join("/"),
+        });
+        continue;
+      }
       await walk(root, abs, out);
       continue;
     }

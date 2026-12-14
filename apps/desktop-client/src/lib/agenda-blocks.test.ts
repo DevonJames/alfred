@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  agendaBlocksTemporarilyDisabled,
+  applyAgendaBlocksUpdate,
   blockRunsOn,
   cleanAgendaBlock,
   nextFittingDay,
@@ -110,5 +112,35 @@ describe("cleanAgendaBlock", () => {
         calendarId: "cal-1",
       }),
     ).toBeNull();
+  });
+});
+
+describe("temporarily disable blocks", () => {
+  const morning = cleanAgendaBlock({
+    id: "morning",
+    name: "Morning",
+    start: "06:45",
+    end: "07:45",
+    repeat: "all",
+    days: [],
+    calendarId: "cal-1",
+  })!;
+
+  it("can flip the pause flag without rewriting blocks", () => {
+    const existing = { blocks: [morning], placed: ["evt-1"], temporarilyDisabled: false };
+    const paused = applyAgendaBlocksUpdate(existing, { temporarilyDisabled: true });
+    expect(agendaBlocksTemporarilyDisabled(paused)).toBe(true);
+    expect(paused.blocks).toEqual([morning]);
+    expect(paused.placed).toEqual(["evt-1"]);
+
+    const resumed = applyAgendaBlocksUpdate(paused, { temporarilyDisabled: false });
+    expect(agendaBlocksTemporarilyDisabled(resumed)).toBe(false);
+    expect(resumed.blocks).toEqual([morning]);
+  });
+
+  it("keeps the pause flag when only blocks are replaced", () => {
+    const existing = { blocks: [morning], placed: [], temporarilyDisabled: true };
+    const next = applyAgendaBlocksUpdate(existing, { blocks: [morning] });
+    expect(agendaBlocksTemporarilyDisabled(next)).toBe(true);
   });
 });

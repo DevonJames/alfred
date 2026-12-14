@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alfred // setup</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Syne:wght@700;800&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #05080f;
+        --fg: #e8eef5;
+        --muted: #8b9bb0;
+        --line: #1c2733;
+        --mint: #3dffc4;
+        --danger: #ff8b7a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+      }
+      main {
+        max-width: 38rem;
+        margin: 0 auto;
+        padding: 3.5rem 1.25rem 4rem;
+      }
+      h1 {
+        font-family: Syne, sans-serif;
+        font-weight: 800;
+        letter-spacing: 0.14em;
+        font-size: 1.4rem;
+        margin: 0 0 0.75rem;
+      }
+      p { color: var(--muted); line-height: 1.5; }
+      label {
+        display: block;
+        margin: 1.25rem 0 0.4rem;
+        font-size: 0.72rem;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      input, textarea {
+        width: 100%;
+        border: 1px solid var(--line);
+        background: #0b1018;
+        color: var(--fg);
+        font: inherit;
+        padding: 0.75rem 0.8rem;
+      }
+      textarea { min-height: 9rem; resize: vertical; }
+      button {
+        margin-top: 1.4rem;
+        border: 1px solid rgba(61, 255, 196, 0.45);
+        background: transparent;
+        color: var(--mint);
+        font: inherit;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        padding: 0.75rem 1rem;
+        cursor: pointer;
+      }
+      .error { color: var(--danger); min-height: 1.2rem; }
+      a { color: var(--mint); }
+      #friend-field[hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>ALFRED</h1>
+      <p>Before the first conversation, Alfred needs to know who you are.</p>
+      <form id="setup">
+        <label for="name">Your name</label>
+        <input id="name" name="name" autocomplete="name" required />
+        <label for="address">How should Alfred address you?</label>
+        <input id="address" name="address" required />
+        <label for="instructions">Extra instructions for your butler</label>
+        <textarea id="instructions" name="instructions" placeholder="Anything Alfred should always keep in mind."></textarea>
+        <div id="friend-field" hidden>
+          <label for="broker-url">Owner's broker address</label>
+          <input id="broker-url" name="brokerUrl" autocomplete="off" spellcheck="false" placeholder="https://" />
+          <label for="friend-code">Friend code</label>
+          <input id="friend-code" name="friendCode" autocomplete="off" spellcheck="false" />
+          <p>The code lets Alfred use the owner's model access. It is not an API key, and the key stays with the owner.</p>
+        </div>
+        <p class="error" id="error" role="alert"></p>
+        <button type="submit">Save and continue</button>
+      </form>
+    </main>
+    <script>
+      const form = document.getElementById("setup");
+      const error = document.getElementById("error");
+      const friendField = document.getElementById("friend-field");
+      const friendCode = document.getElementById("friend-code");
+
+      fetch("/setup/status")
+        .then((res) => res.json())
+        .then((status) => {
+          if (status.name) document.getElementById("name").value = status.name;
+          if (status.address) document.getElementById("address").value = status.address;
+          if (status.instructions) document.getElementById("instructions").value = status.instructions;
+          if (status.broker) {
+            friendField.hidden = false;
+            if (status.brokerUrl) document.getElementById("broker-url").value = status.brokerUrl;
+            friendCode.required = !status.hasFriendCode;
+            if (status.hasFriendCode) friendCode.placeholder = "Saved. Enter a new code to replace it.";
+          }
+        })
+        .catch(() => {
+          error.textContent = "Alfred could not read its setup state.";
+        });
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        const body = {
+          name: document.getElementById("name").value,
+          address: document.getElementById("address").value,
+          instructions: document.getElementById("instructions").value,
+          friendCode: friendCode.value,
+          brokerUrl: document.getElementById("broker-url").value,
+        };
+        const res = await fetch("/setup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          error.textContent = payload.error || "Setup could not be saved.";
+          return;
+        }
+        location.href = "/";
+      });
+    </script>
+  </body>
+</html>

@@ -29,9 +29,11 @@ export function personaDirForProfile(profileId: string): string {
 /** Shared OIP-local provider for desktop HTTP APIs (canonical for mobile). */
 export function oipForProfile(profileId?: string): OipLocalMemoryProvider {
   const id = activeProfileId(profileId);
-  const existing = providers.get(id);
+  const root = oipRootForProfile(id);
+  const key = `${id}::${root}`;
+  const existing = providers.get(key);
   if (existing) return existing;
-  const created = new OipLocalMemoryProvider(oipRootForProfile(id));
-  providers.set(id, created);
+  const created = new OipLocalMemoryProvider(root);
+  providers.set(key, created);
   return created;
 }

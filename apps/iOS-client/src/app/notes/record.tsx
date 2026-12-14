@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   RecordingPresets,
   requestRecordingPermissionsAsync,
@@ -10,9 +10,9 @@ import { Image } from "expo-image";
 import * as Haptics from "expo-haptics";
 import { useKeepAwake } from "expo-keep-awake";
 import { router, type Href } from "expo-router";
-import { Camera, Minus, Pause, Plus, Square, X } from "lucide-react-native";
-import { useEffect, useRef, useState } from "react";
-import { AppState, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Camera, ChevronDown, Minus, Pause, Plus, Square, Video, X } from "lucide-react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AppState, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -28,11 +28,22 @@ import {
   LIVE,
   MUTED,
   Notice,
+  Sheet,
 } from "@/components/ui";
-import { desktopErrorMessage } from "@/lib/desktop-api";
+import { useConnection } from "@/lib/connection";
+import { desktopErrorMessage, getAgendaBoard, memorySettingsState } from "@/lib/desktop-api";
 import { prepareNoteRecordingSession, releaseAudioSession } from "@/lib/audio";
 import { prepareNoteStill, saveStillToLibrary } from "@/lib/note-stills";
-import { useNoteUpload, type NoteStillInput } from "@/lib/note-upload";
+import { prepareNoteVideo, saveVideoToLibrary } from "@/lib/note-videos";
+import {
+  agendaNoteTitleOptions,
+  defaultAgendaNoteTitle,
+  flattenAgendaEvents,
+  formatNoteTitleRange,
+  noteTitleRoleLabel,
+  type NoteTitleOption,
+} from "@/lib/note-title";
+import { useNoteUpload, type NoteStillInput, type NoteVideoInput } from "@/lib/note-upload";
 import type { AudioNoteTemplate } from "@/lib/types";
 
 const LONG_AFTER_SECONDS = 50 * 60;
@@ -72,17 +83,50 @@ function RecordingKeepAwake() {
 
 export default function RecordNote() {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const queryClient = useQueryClient();
   const [durationMode, setDurationMode] = useState<"short" | "long">("long");
   const [template, setTemplate] = useState<AudioNoteTemplate>("meeting");
   const [title, setTitle] = useState("");
+  const [noteProjects, setNoteProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const [noteProjectId, setNoteProjectId] = useState<string | undefined>();
+  useEffect(() => {
+    memorySettingsState()
+      .then((state) => setNoteProjects(state.projects ?? []))
+      .catch(() => {});
+  }, []);
+  const [titleTouched, setTitleTouched] = useState(false);
+  const [selectedTitleId, setSelectedTitleId] = useState<string | "custom" | null>(null);
+  const [titleMenuOpen, setTitleMenuOpen] = useState(false);
   const [attendees, setAttendees] = useState("");
+  const connected = useConnection((s) => Boolean(s.serverUrl));
+  const agenda = useQuery({
+    queryKey: ["agenda", "board", "today"],
+    queryFn: () => getAgendaBoard({ view: "today" }),
+    enabled: connected,
+  });
+  const titleOptions = useMemo(
+    () => agendaNoteTitleOptions(flattenAgendaEvents(agenda.data?.calendars), new Date()),
+    [agenda.data],
+  );
+  const selectedTitle = titleOptions.find((option) => option.id === selectedTitleId) ?? null;
+
+  const pickTitleOption = (option: NoteTitleOption) => {
+    setSelectedTitleId(option.id);
+    setTitle(option.title);
+    setTitleTouched(true);
+    setTitleMenuOpen(false);
+  };
   const [phase, setPhase] = useState<"setup" | "recording" | "paused" | "uploading">("setup");
   const [elapsed, setElapsed] = useState(0);
   const [levels, setLevels] = useState<number[]>(Array(16).fill(0.08));
   const [error, setError] = useState<string | null>(null);
   const [stills, setStills] = useState<NoteStillInput[]>([]);
+  const [videos, setVideos] = useState<NoteVideoInput[]>([]);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraMode, setCameraMode] = useState<"picture" | "video">("picture");
+  const [videoRecording, setVideoRecording] = useState(false);
+  const [videoElapsed, setVideoElapsed] = useState(0);
   const [capturing, setCapturing] = useState(false);
   const [zoom, setZoom] = useState(0);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -90,6 +134,11 @@ export default function RecordNote() {
   const recorder = useAudioRecorder(RECORD_OPTIONS);
   const cameraRef = useRef<CameraView>(null);
   const pinchStartZoom = useRef(0);
+  const videoBusyRef = useRef(false);
+  const videoPromiseRef = useRef<Promise<{ uri: string } | undefined> | null>(null);
+  const videoStartedAtRef = useRef<number | null>(null);
+  const audioFileOffsetRef = useRef(0);
+  const videoOffsetRef = useRef(0);
   const recState = useAudioRecorderState(recorder, 80);
   const startingRef = useRef(false);
   const startedAtRef = useRef<number | null>(null);
@@ -143,19 +192,38 @@ export default function RecordNote() {
   }, [elapsed, durationMode]);
 
   useEffect(() => {
+    if (titleTouched || selectedTitleId) return;
+    const suggested = defaultAgendaNoteTitle(titleOptions);
+    if (!suggested) return;
+    setSelectedTitleId(suggested.id);
+    setTitle(suggested.title);
+  }, [titleOptions, titleTouched, selectedTitleId]);
+
+  useEffect(() => {
     if (!cameraOpen || phase !== "recording") return;
+    if (videoBusyRef.current || videoRecording) return;
     if (recState.isRecording) return;
     try {
       recorder.record();
     } catch {
       // keep the same file; do not re-prepare the session
     }
-  }, [cameraOpen, phase, recState.isRecording]);
+  }, [cameraOpen, phase, recState.isRecording, videoRecording]);
+
+  useEffect(() => {
+    if (!videoRecording) return;
+    const tick = setInterval(() => {
+      const started = videoStartedAtRef.current;
+      setVideoElapsed(started ? Math.floor((Date.now() - started) / 1000) : 0);
+    }, 250);
+    return () => clearInterval(tick);
+  }, [videoRecording]);
 
   const startRecording = async () => {
     if (startingRef.current || phase !== "setup") return;
     startingRef.current = true;
     setError(null);
+    Keyboard.dismiss();
     try {
       const permission = await requestRecordingPermissionsAsync();
       if (!permission.granted) {
@@ -213,9 +281,11 @@ export default function RecordNote() {
         title,
         template,
         attendees: names,
+        projectId: noteProjectId,
         durationSeconds: elapsed,
-        durationMode: elapsed >= LONG_AFTER_SECONDS ? "long" : durationMode,
+        durationMode: elapsed >= LONG_AFTER_SECONDS || videos.length ? "long" : durationMode,
         stills,
+        videos,
       });
       if (result.noteId) return { noteId: result.noteId, deferred: false };
       if (result.deferred) return { deferred: true };
@@ -235,15 +305,25 @@ export default function RecordNote() {
     },
   });
 
-  const openCamera = async () => {
+  const openCamera = async (mode: "picture" | "video") => {
     setError(null);
+    Keyboard.dismiss();
     const permission = cameraPermission?.granted ? cameraPermission : await requestCameraPermission();
     if (!permission.granted) {
-      setError("Camera permission is required to take pictures during a note.");
+      setError("Camera permission is required to capture during a note.");
       return;
     }
     setZoom(0);
+    setCameraMode(mode);
+    setVideoRecording(false);
+    setVideoElapsed(0);
     setCameraOpen(true);
+  };
+
+  const closeCamera = () => {
+    if (videoBusyRef.current || videoRecording) return;
+    setCameraOpen(false);
+    setVideoRecording(false);
   };
 
   const pinch = Gesture.Pinch()
@@ -273,11 +353,89 @@ export default function RecordNote() {
     }
   };
 
+  const startVideo = async () => {
+    if (videoBusyRef.current || videoRecording || !cameraRef.current) return;
+    videoBusyRef.current = true;
+    audioFileOffsetRef.current = (recState.durationMillis ?? 0) / 1000;
+    videoOffsetRef.current = wallElapsed();
+    try {
+      if (recorder.isRecording) recorder.pause();
+      setVideoRecording(true);
+      setVideoElapsed(0);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      videoStartedAtRef.current = Date.now();
+      const pending = cameraRef.current.recordAsync();
+      videoPromiseRef.current = pending;
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } catch (err) {
+      videoBusyRef.current = false;
+      videoStartedAtRef.current = null;
+      setVideoRecording(false);
+      try {
+        if (phase === "recording") recorder.record();
+      } catch {
+        // keep the same file
+      }
+      setError(err instanceof Error ? err.message : "Couldn't start video.");
+    }
+  };
+
+  const stopVideo = async () => {
+    if (!videoBusyRef.current && !videoRecording) return;
+    setCapturing(true);
+    try {
+      cameraRef.current?.stopRecording();
+      const recorded = await videoPromiseRef.current;
+      const durationSeconds = videoStartedAtRef.current
+        ? Math.max(1, Math.round((Date.now() - videoStartedAtRef.current) / 1000))
+        : videoElapsed;
+      videoPromiseRef.current = null;
+      videoStartedAtRef.current = null;
+      setVideoRecording(false);
+      try {
+        if (phase === "paused") {
+          elapsedBeforePauseRef.current = videoOffsetRef.current + durationSeconds;
+          startedAtRef.current = Date.now();
+        }
+        recorder.record();
+        if (phase === "paused") setPhase("recording");
+      } catch {
+        // same file — do not re-prepare
+      }
+      videoBusyRef.current = false;
+      setCameraOpen(false);
+      if (!recorded?.uri) throw new Error("The camera did not return a video.");
+      await saveVideoToLibrary(recorded.uri).catch(() => undefined);
+      const prepared = await prepareNoteVideo({
+        uri: recorded.uri,
+        offsetSeconds: Math.max(0, videoOffsetRef.current),
+        durationSeconds,
+        audioFileOffsetSeconds: audioFileOffsetRef.current,
+      });
+      setVideos((current) => [...current, prepared.video]);
+      if (prepared.still) setStills((current) => [...current, prepared.still!]);
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } catch (err) {
+      setVideoRecording(false);
+      videoBusyRef.current = false;
+      videoPromiseRef.current = null;
+      videoStartedAtRef.current = null;
+      try {
+        if (phase === "recording") recorder.record();
+      } catch {
+        // same file
+      }
+      setError(err instanceof Error ? err.message : "Couldn't save that video.");
+    } finally {
+      setCapturing(false);
+    }
+  };
+
   const busy = phase === "uploading" || upload.isPending;
 
   return (
     <Backdrop>
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }} enabled={phase === "setup"}>
         <View style={[styles.screen, { paddingTop: insets.top + 12, paddingBottom: insets.bottom + 16 }]}>
           <View style={styles.top}>
             <Label>New recording</Label>
@@ -306,7 +464,7 @@ export default function RecordNote() {
             ) : null}
             {phase === "recording" ? (
               <Text style={styles.hint}>
-                Keep recording if you lock the phone or switch apps. Snap a slide any time — it goes to Photos and into this note.
+                Keep recording if you lock the phone or switch apps. Snap a slide or film a clip — photos and videos go to Photos and into this note. Audio pauses only after you hit Record on video.
               </Text>
             ) : null}
             <View style={styles.chips}>
@@ -320,7 +478,46 @@ export default function RecordNote() {
               ))}
             </View>
 
-            <Field label="Title" value={title} onChangeText={setTitle} placeholder="Optional" />
+            <Label>Title</Label>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingBottom: 8 }}>
+              <Pressable onPress={() => setNoteProjectId(undefined)}>
+                <Text style={{ color: noteProjectId ? FAINT : LIVE, fontSize: 13 }}>No project</Text>
+              </Pressable>
+              {noteProjects.map((project) => (
+                <Pressable key={project.id} onPress={() => setNoteProjectId(project.id)}>
+                  <Text style={{ color: noteProjectId === project.id ? LIVE : FAINT, fontSize: 13 }}>{project.name}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            <Pressable onPress={() => setTitleMenuOpen(true)} style={styles.titlePick}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.titlePickText}>
+                  {selectedTitle
+                    ? selectedTitle.title
+                    : title.trim()
+                      ? title
+                      : titleOptions.length
+                        ? "Choose from today's agenda"
+                        : "Type your own name"}
+                </Text>
+                {selectedTitle ? (
+                  <Text style={styles.titlePickMeta}>
+                    {noteTitleRoleLabel(selectedTitle.role)}
+                    {formatNoteTitleRange(selectedTitle) ? ` · ${formatNoteTitleRange(selectedTitle)}` : ""}
+                  </Text>
+                ) : null}
+              </View>
+              <ChevronDown color={MUTED} size={18} />
+            </Pressable>
+            <Field
+              value={title}
+              onChangeText={(value) => {
+                setTitleTouched(true);
+                setSelectedTitleId("custom");
+                setTitle(value);
+              }}
+              placeholder="Or type your own name"
+            />
             <Field
               label="Attendees"
               value={attendees}
@@ -340,12 +537,22 @@ export default function RecordNote() {
                     />
                   ))}
                 </View>
-                {stills.length ? (
+                {stills.length || videos.length ? (
                   <ScrollView horizontal contentContainerStyle={styles.stillStrip}>
                     {stills.map((still) => (
                       <View key={still.uri} style={styles.stillThumbWrap}>
                         <Image source={{ uri: still.uri }} style={styles.stillThumb} />
                         <Text style={styles.stillStamp}>{formatElapsed(still.offsetSeconds)}</Text>
+                      </View>
+                    ))}
+                    {videos.map((video) => (
+                      <View key={video.uri} style={styles.stillThumbWrap}>
+                        <View style={[styles.stillThumb, styles.videoThumb]}>
+                          <Text style={styles.videoThumbText}>VID</Text>
+                        </View>
+                        <Text style={styles.stillStamp}>
+                          {formatElapsed(video.offsetSeconds)} · {formatElapsed(video.durationSeconds)}
+                        </Text>
                       </View>
                     ))}
                   </ScrollView>
@@ -358,16 +565,27 @@ export default function RecordNote() {
 
           <View style={styles.actions}>
             {phase === "setup" ? (
-              <Button label="Start recording" onPress={() => startRecording().catch((err) => setError(String(err)))} />
+              <>
+                <Button label="Start recording" onPress={() => startRecording().catch((err) => setError(String(err)))} />
+                <Button
+                  variant="ghost"
+                  label="Upload a recording instead"
+                  onPress={() => router.replace("/notes/upload" as Href)}
+                />
+              </>
             ) : phase === "recording" || phase === "paused" ? (
               <View style={styles.row}>
                 <Pressable onPress={() => pauseOrResume().catch((err) => setError(String(err)))} style={styles.sideBtn}>
                   <Pause color={BONE} size={18} />
                   <Text style={styles.sideText}>{phase === "paused" ? "Resume" : "Pause"}</Text>
                 </Pressable>
-                <Pressable onPress={() => openCamera().catch((err) => setError(String(err)))} style={styles.sideBtn}>
+                <Pressable onPress={() => openCamera("picture").catch((err) => setError(String(err)))} style={styles.sideBtn}>
                   <Camera color={BONE} size={18} />
                   <Text style={styles.sideText}>Photo</Text>
+                </Pressable>
+                <Pressable onPress={() => openCamera("video").catch((err) => setError(String(err)))} style={styles.sideBtn}>
+                  <Video color={BONE} size={18} />
+                  <Text style={styles.sideText}>Video</Text>
                 </Pressable>
                 <Pressable onPress={() => upload.mutate()} style={styles.stopBtn}>
                   <Square color={BONE} size={16} />
@@ -383,13 +601,65 @@ export default function RecordNote() {
           </View>
         </View>
       </KeyboardAvoidingView>
-      <Modal visible={cameraOpen} animationType="fade" presentationStyle="overFullScreen" transparent>
+      <Sheet visible={titleMenuOpen} title="Note title" onClose={() => setTitleMenuOpen(false)}>
+        {titleOptions.length ? (
+          titleOptions.map((option) => (
+            <Pressable
+              key={option.id}
+              onPress={() => pickTitleOption(option)}
+              style={[styles.titleOption, selectedTitleId === option.id ? styles.titleOptionActive : null]}
+            >
+              <Text style={styles.titleOptionText}>{option.title}</Text>
+              <Text style={styles.titlePickMeta}>
+                {noteTitleRoleLabel(option.role)}
+                {formatNoteTitleRange(option) ? ` · ${formatNoteTitleRange(option)}` : ""}
+              </Text>
+            </Pressable>
+          ))
+        ) : (
+          <Text style={styles.hint}>
+            {agenda.isLoading
+              ? "Loading today's agenda…"
+              : "No nearby events on today's agenda. Type a name instead."}
+          </Text>
+        )}
+        <Pressable
+          onPress={() => {
+            setSelectedTitleId("custom");
+            setTitleTouched(true);
+            setTitleMenuOpen(false);
+          }}
+          style={[styles.titleOption, selectedTitleId === "custom" ? styles.titleOptionActive : null]}
+        >
+          <Text style={styles.titleOptionText}>Type your own</Text>
+        </Pressable>
+      </Sheet>
+      {cameraOpen ? (
+        <View style={[styles.cameraOverlay, { width: windowWidth, height: windowHeight }]} pointerEvents="auto">
         <GestureHandlerRootView style={{ flex: 1 }}>
           <View style={[styles.cameraScreen, { paddingTop: insets.top + 12, paddingBottom: insets.bottom + 16 }]}>
             <View style={styles.cameraTop}>
-              <Text style={styles.timer}>{formatElapsed(elapsed)}</Text>
-              <Pressable onPress={() => setCameraOpen(false)} hitSlop={12}>
+              <Text style={styles.timer}>
+                {videoRecording ? formatElapsed(videoElapsed) : formatElapsed(elapsed)}
+              </Text>
+              <Pressable onPress={closeCamera} hitSlop={12} disabled={videoRecording || capturing}>
                 <X color={BONE} size={22} />
+              </Pressable>
+            </View>
+            <View style={styles.modeRow}>
+              <Pressable
+                onPress={() => setCameraMode("picture")}
+                disabled={videoRecording}
+                style={[styles.modeChip, cameraMode === "picture" ? styles.modeChipActive : null]}
+              >
+                <Text style={styles.modeChipText}>Photo</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setCameraMode("video")}
+                disabled={videoRecording}
+                style={[styles.modeChip, cameraMode === "video" ? styles.modeChipActive : null]}
+              >
+                <Text style={styles.modeChipText}>Video</Text>
               </Pressable>
             </View>
             <View style={styles.viewfinder}>
@@ -397,8 +667,8 @@ export default function RecordNote() {
                 ref={cameraRef}
                 style={StyleSheet.absoluteFill}
                 facing="back"
-                mode="picture"
-                mute
+                mode={cameraMode === "video" || videoRecording ? "video" : "picture"}
+                mute={!videoRecording}
                 animateShutter={false}
                 zoom={zoom}
               />
@@ -428,14 +698,31 @@ export default function RecordNote() {
                 <Plus color={BONE} size={18} />
               </Pressable>
             </View>
-            <Text style={styles.hint}>Pinch or use + / − to frame a slide. Recording keeps going.</Text>
-            <Pressable onPress={() => takeStill().catch((err) => setError(String(err)))} style={styles.shutter} disabled={capturing}>
-              <View style={styles.shutterInner} />
-            </Pressable>
-            {capturing ? <Text style={styles.hint}>Saving picture…</Text> : null}
+            <Text style={styles.hint}>
+              {cameraMode === "video"
+                ? videoRecording
+                  ? "Note audio is paused. Stop to store the clip and resume the same recording."
+                  : "Framing stays muted. Note audio keeps going until you hit Record."
+                : "Pinch or use + / − to frame a slide. Recording keeps going."}
+            </Text>
+            {cameraMode === "video" ? (
+              <Pressable
+                onPress={() => (videoRecording ? stopVideo() : startVideo()).catch((err) => setError(String(err)))}
+                style={[styles.shutter, videoRecording ? styles.shutterLive : null]}
+                disabled={capturing}
+              >
+                <View style={[styles.shutterInner, videoRecording ? styles.shutterInnerLive : null]} />
+              </Pressable>
+            ) : (
+              <Pressable onPress={() => takeStill().catch((err) => setError(String(err)))} style={styles.shutter} disabled={capturing}>
+                <View style={styles.shutterInner} />
+              </Pressable>
+            )}
+            {capturing ? <Text style={styles.hint}>{cameraMode === "video" ? "Saving video…" : "Saving picture…"}</Text> : null}
           </View>
         </GestureHandlerRootView>
-      </Modal>
+        </View>
+      ) : null}
     </Backdrop>
   );
 }
@@ -457,9 +744,10 @@ const styles = StyleSheet.create({
   bars: { flexDirection: "row", alignItems: "flex-end", gap: 3, height: 48, marginTop: 8 },
   bar: { width: 6, borderRadius: 2 },
   actions: { gap: 10 },
-  row: { flexDirection: "row", gap: 10 },
+  row: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
   sideBtn: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: "22%",
     borderWidth: 1,
     borderColor: LINE,
     minHeight: 56,
@@ -480,10 +768,52 @@ const styles = StyleSheet.create({
   },
   sideText: { color: BONE, fontSize: 15, fontWeight: "600" },
   hint: { color: MUTED, fontSize: 12, textAlign: "center" },
+  titlePick: {
+    borderWidth: 1,
+    borderColor: LINE,
+    minHeight: 56,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  titlePickText: { color: BONE, fontSize: 16 },
+  titlePickMeta: { color: FAINT, fontSize: 12, marginTop: 2 },
+  titleOption: {
+    borderWidth: 1,
+    borderColor: LINE,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    marginBottom: 8,
+    gap: 4,
+  },
+  titleOptionActive: { borderColor: "rgba(216, 165, 74, 0.55)" },
+  titleOptionText: { color: BONE, fontSize: 16 },
   stillStrip: { gap: 8, paddingTop: 8 },
   stillThumbWrap: { alignItems: "center", gap: 4 },
   stillThumb: { width: 56, height: 56, borderWidth: 1, borderColor: LINE },
+  videoThumb: { alignItems: "center", justifyContent: "center", backgroundColor: "#111317" },
+  videoThumbText: { color: BONE, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 },
+  modeRow: { flexDirection: "row", justifyContent: "center", gap: 8 },
+  modeChip: {
+    borderWidth: 1,
+    borderColor: LINE,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+  },
+  modeChipActive: { borderColor: "rgba(216, 165, 74, 0.55)" },
+  modeChipText: { color: BONE, fontSize: 13, fontWeight: "600" },
+  shutterLive: { borderColor: LIVE },
+  shutterInnerLive: { backgroundColor: LIVE, borderRadius: 8, width: 28, height: 28 },
   stillStamp: { color: FAINT, fontSize: 10, fontVariant: ["tabular-nums"] },
+  cameraOverlay: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    zIndex: 20,
+    backgroundColor: "#0A0B0D",
+  },
   cameraScreen: { flex: 1, backgroundColor: "#0A0B0D", paddingHorizontal: 20, gap: 12 },
   cameraTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   viewfinder: { flex: 1, overflow: "hidden", backgroundColor: "#111317" },

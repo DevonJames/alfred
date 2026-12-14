@@ -3,9 +3,11 @@ import {
   applyPrivacyTighten,
   loadDesktopSettings,
   saveDesktopSettings,
+  type ModelMode,
   type PrivacyMode,
   type VoiceMode,
 } from "../lib/desktop-settings.js";
+import { publishInferenceConfig } from "../lib/intelligence/publish.js";
 import { extractBearerToken } from "../lib/device-auth.js";
 import { findDeviceByToken } from "../lib/device-store.js";
 import { activeProfileId } from "../lib/oip-memory.js";
@@ -28,6 +30,8 @@ async function settingsPayload(authHeader: string | undefined) {
       privacyMode: file.privacyMode,
       activeMemoryProvider: process.env.ALFRED_MEMORY_PROVIDER_ID?.trim() || "memory.oip-local",
       voiceMode: file.voiceMode,
+      modelMode: file.modelMode,
+      localOnly: file.privacyMode === "local_only" || file.modelMode === "local",
       profileId: activeProfileId(),
       desktopName: desktopName(),
       device: device
@@ -45,7 +49,7 @@ settingsRouter.get("/", async (c) => {
 
 /** PATCH /api/settings — phone may only tighten privacyMode. */
 settingsRouter.patch("/", async (c) => {
-  let body: { privacyMode?: string; voiceMode?: string } = {};
+  let body: { privacyMode?: string; voiceMode?: string; modelMode?: string } = {};
   try {
     body = (await c.req.json()) as typeof body;
   } catch {
@@ -55,6 +59,7 @@ settingsRouter.patch("/", async (c) => {
   const current = await loadDesktopSettings();
   let privacyMode = current.privacyMode;
   let voiceMode = current.voiceMode;
+  let modelMode = current.modelMode;
 
   if (body.privacyMode) {
     const requested = body.privacyMode as PrivacyMode;
@@ -86,10 +91,29 @@ settingsRouter.patch("/", async (c) => {
     voiceMode = requested;
   }
 
+  if (body.modelMode) {
+    const requested = body.modelMode as ModelMode;
+    if (requested !== "cloud" && requested !== "local") {
+      return c.json({ error: "Invalid modelMode" }, 400);
+    }
+    modelMode = requested;
+  }
+
   await saveDesktopSettings({
     privacyMode,
     voiceMode,
     browserChannel: current.browserChannel,
+    modelMode,
+    interfaceMode: current.interfaceMode,
+    appearance: current.appearance,
+    llmPrimaryProvider: current.llmPrimaryProvider,
+    llmPrimaryModel: current.llmPrimaryModel,
+    llmSecondaryProvider: current.llmSecondaryProvider,
+    llmSecondaryModel: current.llmSecondaryModel,
+    chatMemoryScope: current.chatMemoryScope,
+  });
+  await publishInferenceConfig().catch((err) => {
+    console.warn("[inference] could not publish model mode:", err);
   });
   return c.json(await settingsPayload(c.req.header("Authorization")));
 });

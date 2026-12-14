@@ -66,7 +66,12 @@ async function prepareLiveKitAudio(native: LiveKitNativeModule): Promise<void> {
   await session
     .setAppleAudioConfiguration?.({
       audioCategory: "playAndRecord",
-      audioCategoryOptions: ["allowBluetooth", "allowBluetoothA2DP", "defaultToSpeaker"],
+      audioCategoryOptions: [
+        "allowBluetooth",
+        "allowBluetoothA2DP",
+        "allowAirPlay",
+        "defaultToSpeaker",
+      ],
       // videoChat enables AEC and still routes to a headset when one is attached.
       audioMode: "videoChat",
     })
@@ -75,6 +80,30 @@ async function prepareLiveKitAudio(native: LiveKitNativeModule): Promise<void> {
   await session.startAudioSession().catch(() => {});
   await session.setDefaultRemoteAudioTrackVolume?.(1).catch(() => {});
   // Do not force_speaker — that fights AirPods/headphones for pocket use.
+}
+
+/**
+ * Re-apply speaker and echo cancellation after expo-audio has configured the
+ * shared session. Call this while the app is active. Changing the category
+ * after the screen locks leaves the audio unit unable to start again.
+ */
+export async function rearmLiveKitAudio(): Promise<void> {
+  const loaded = loadSdk();
+  if (!loaded) return;
+  await prepareLiveKitAudio(loaded.native);
+}
+
+/**
+ * Turn the existing WebRTC session back on after an interruption, such as the
+ * lock chime. This is `setActive(true)` only. It does not change the category,
+ * and it does not call `audioSessionDidActivate` — that method belongs to
+ * CallKit's didActivate callback. Calling it without a call marks the session
+ * active without starting the audio unit, and the next playback crashes.
+ */
+export async function reactivateLiveKitAudio(): Promise<void> {
+  const loaded = loadSdk();
+  if (!loaded) return;
+  await loaded.native.AudioSession?.startAudioSession?.().catch(() => {});
 }
 
 function ensureRemoteAudioAudible(track: RemoteTrack): void {

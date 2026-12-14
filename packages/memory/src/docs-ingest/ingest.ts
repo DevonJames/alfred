@@ -4,12 +4,20 @@ import { hashBytes } from "../oip-local/hashing.js";
 import { defaultOipMemoryRoot } from "../oip-local/paths.js";
 import { OipLocalMemoryProvider } from "../oip-local/provider.js";
 import { chunkMarkdown } from "./chunk.js";
-import { defaultDocsExtractor, type DocsExtractor } from "./extract.js";
+import { defaultDocsExtractor, emptyExtraction, type DocsExtractor } from "./extract.js";
+import { embedPassage } from "../embeddings/embed.js";
+import { CHUNK_ANALYSIS_CONCURRENCY, mapPool } from "../pool.js";
+import { normalizeProjectIds, projectIdsOf, projectMembership, runWithProjectIds } from "../projects.js";
 import { loadDocsLedger, saveDocsLedger, upsertDocsLedgerEntry } from "./ledger.js";
 import { upsertFolderEntity, writeDocsFileToOip } from "./oip-write.js";
 import { findDocsSource, loadDocsSources } from "./sources.js";
 import type { DocsIngestItemResult, DocsIngestRunResult, DocsLedgerEntry, DocsSource } from "./types.js";
-import { extractDocsFileText, mimeForDocsFileKind } from "./text.js";
+import {
+  docsFileKindFromPath,
+  extractDocsFileText,
+  mimeForDocsFileKind,
+  readRtfdPackageBytes,
+} from "./text.js";
 import { isDirectory, walkMarkdownFiles } from "./walk.js";
 
 export async function ingestDocsFolders(opts: {
@@ -46,6 +54,7 @@ export async function ingestDocsFolders(opts: {
   const ledger = await loadDocsLedger(profileId);
   const processed: DocsIngestItemResult[] = [];
   const folderDids = new Map<string, string>();
+  let vectorMeta: { provider: string; model: string } | null = null;
 
   for (const source of sources) {
     if (!(await isDirectory(source.path))) {
@@ -71,12 +80,16 @@ export async function ingestDocsFolders(opts: {
 
     const files = await walkMarkdownFiles(source.path);
     for (const file of files) {
-      const bytes = await readFile(file.absPath);
+      const bytes =
+        docsFileKindFromPath(file.absPath) === "rtfd"
+          ? await readRtfdPackageBytes(file.absPath)
+          : await readFile(file.absPath);
       const contentHash = hashBytes(bytes);
       const prev = ledger.get(file.absPath);
       if (prev?.contentHash === contentHash && prev.fileDid) {
         if (!opts.dryRun && folderDid) {
           await ensureFolderMembership(provider, prev, folderDid);
+          await syncProjectMembership(provider, prev, source.projectIds);
           upsertDocsLedgerEntry(ledger, { ...prev, lastIngestedAt: learnedAt });
         }
         processed.push({
@@ -131,30 +144,49 @@ export async function ingestDocsFolders(opts: {
       }
 
       try {
-        const extracted = [];
-        for (const chunk of chunks) {
-          const result = await extractor({
-            fileRelPath: file.relPath,
-            folderLabel: source.label,
-            sectionTitle: chunk.title,
-            sectionText: chunk.text,
-          });
-          extracted.push({ chunk, result });
-        }
-        const written = await writeDocsFileToOip({
-          provider,
-          source,
-          absPath: file.absPath,
-          relPath: file.relPath,
-          bytes,
-          text,
-          mimeType: mimeForDocsFileKind(extractedText.kind),
-          chunks,
-          extracted,
-          learnedAt,
-          previous: prev,
-          folderDid: folderDid!,
+        const analyzed = await mapPool(chunks, CHUNK_ANALYSIS_CONCURRENCY, async (chunk) => {
+          const [result, embedded] = await Promise.all([
+            extractor({
+              fileRelPath: file.relPath,
+              folderLabel: source.label,
+              sectionTitle: chunk.title,
+              sectionText: chunk.text,
+            }).catch(() => emptyExtraction()),
+            opts.dryRun ? Promise.resolve(null) : embedPassage(provider.path, chunk.text),
+          ]);
+          return { chunk, result, embedded };
         });
+        const written = await runWithProjectIds(source.projectIds, () =>
+          writeDocsFileToOip({
+            provider,
+            source,
+            absPath: file.absPath,
+            relPath: file.relPath,
+            bytes,
+            text,
+            mimeType: mimeForDocsFileKind(extractedText.kind),
+            chunks,
+            extracted: analyzed.map(({ chunk, result }) => ({ chunk, result })),
+            learnedAt,
+            previous: prev,
+            folderDid: folderDid!,
+            projectIds: source.projectIds,
+          }),
+        );
+        for (const item of analyzed) {
+          const recordId = written.sectionKeys[item.chunk.key];
+          if (!recordId || !item.embedded) continue;
+          await provider.fileVectors.upsertScoped({
+            recordId,
+            revision: contentHash,
+            text: item.chunk.text,
+            embedding: item.embedded.embedding,
+            projectIds: normalizeProjectIds(source.projectIds),
+            personal: false,
+            embeddingProvider: item.embedded.provider,
+          });
+          vectorMeta = { provider: item.embedded.provider, model: item.embedded.model };
+        }
         upsertDocsLedgerEntry(ledger, {
           path: file.absPath,
           relPath: file.relPath,
@@ -191,10 +223,29 @@ export async function ingestDocsFolders(opts: {
 
   if (!opts.dryRun) {
     await saveDocsLedger(profileId, ledger);
-    await provider.rebuildIndexes();
+    if (vectorMeta) {
+      await provider.fileVectors.writeStore({ provider: vectorMeta.provider, model: vectorMeta.model });
+    }
   }
 
   return { processed, sources };
+}
+
+async function syncProjectMembership(
+  provider: OipLocalMemoryProvider,
+  previous: DocsLedgerEntry,
+  projectIds: string[] | undefined,
+): Promise<void> {
+  const wanted = normalizeProjectIds(projectIds);
+  const ids = [previous.fileDid, ...Object.values(previous.sectionKeys), ...previous.extractDids];
+  for (const id of ids) {
+    if (!id) continue;
+    const rec = await provider.resolveRef(id);
+    if (!rec) continue;
+    const current = projectIdsOf(rec);
+    if (current.length === wanted.length && current.every((item, i) => item === wanted[i])) continue;
+    await provider.updateRecord(id, { alfred: projectMembership(wanted) });
+  }
 }
 
 async function ensureFolderMembership(
@@ -214,7 +265,7 @@ async function ensureFolderMembership(
     await provider.updateRecord(
       id,
       { drefs: { isPartOf: list.length === 1 ? list[0] : list } },
-      { reindex: false },
+      { reindex: true },
     );
   }
 }
@@ -227,7 +278,7 @@ export function speechFromDocsRun(run: DocsIngestRunResult): string {
     return "There are no documentation folders registered. Add one with ingest-docs-source add --path.";
   }
   if (!run.processed.length) {
-    return `No .md, .txt, .rtf, or .pdf files found in ${run.sources.map((s) => s.label).join(", ")}.`;
+    return `No .md, .txt, .rtf, .rtfd, .pdf, .docx, or .epub files found in ${run.sources.map((s) => s.label).join(", ")}.`;
   }
   const parts: string[] = [];
   if (ok.length === 1) {

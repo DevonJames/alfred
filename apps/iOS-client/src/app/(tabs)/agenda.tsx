@@ -10,6 +10,7 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
+  Switch,
   Text,
   TextInput,
   View,
@@ -40,9 +41,11 @@ import {
   listAgendaCalendars,
   listOpenAppleReminders,
   placeReminderInBlock,
+  setAgendaBlocksTemporarilyDisabled,
   updateAgendaEvent,
 } from "@/lib/desktop-api";
 import { rediscover } from "@/lib/discovery";
+import { layoutAgendaBoard, type AgendaDayEvent } from "@/lib/agenda-layout";
 import type { AgendaCalendarEvent, AgendaTimeBlock } from "@/lib/types";
 
 function shiftDate(yyyyMmDd: string, days: number): string {
@@ -64,6 +67,19 @@ function formatClock(iso: string, timeZone: string): string {
   }
 }
 
+function formatDayLabel(isoDate: string, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+    }).format(new Date(`${isoDate}T12:00:00`));
+  } catch {
+    return isoDate;
+  }
+}
+
 /** HH:mm in the board timezone for composer fields. */
 function clockValue(iso: string, timeZone: string): string {
   try {
@@ -80,8 +96,8 @@ function clockValue(iso: string, timeZone: string): string {
 
 function flattenEvents(
   calendars: Array<{ events: AgendaCalendarEvent[]; access: string; title: string }>
-): Array<AgendaCalendarEvent & { writable: boolean }> {
-  const out: Array<AgendaCalendarEvent & { writable: boolean }> = [];
+): AgendaDayEvent[] {
+  const out: AgendaDayEvent[] = [];
   for (const cal of calendars) {
     for (const event of cal.events ?? []) {
       out.push({ ...event, writable: cal.access === "write" });
@@ -89,6 +105,56 @@ function flattenEvents(
   }
   out.sort((a, b) => a.start.localeCompare(b.start));
   return out;
+}
+
+function EventCard(props: {
+  event: AgendaDayEvent;
+  zone: string;
+  compact?: boolean;
+  onEdit: (event: AgendaDayEvent) => void;
+  onDelete: (event: AgendaDayEvent) => void;
+}) {
+  const { event, zone, compact, onEdit, onDelete } = props;
+  return (
+    <Pressable
+      disabled={!event.writable || event.allDay}
+      onPress={() => onEdit(event)}
+      className="active:opacity-80"
+    >
+      <Card
+        testID={`agenda-event-${event.id}`}
+        className={compact ? "border-brass/15 bg-ink-800/80" : undefined}
+      >
+        <View className="flex-row items-start justify-between">
+          <View className="flex-1 pr-3">
+            <Text className={cn("leading-6 text-bone", compact ? "text-sm" : "text-base")}>
+              {event.title || "Untitled"}
+            </Text>
+            <Text className="mt-1 text-xs text-faint">
+              {event.allDay
+                ? "All day"
+                : `${formatClock(event.start, zone)} – ${formatClock(event.end, zone)}`}
+              {event.calendarTitle ? ` · ${event.calendarTitle}` : ""}
+            </Text>
+            {event.location ? (
+              <Text className="mt-1 text-xs text-muted" numberOfLines={1}>
+                {event.location}
+              </Text>
+            ) : null}
+          </View>
+          {event.writable ? (
+            <Pressable
+              testID={`agenda-delete-${event.id}`}
+              onPress={() => onDelete(event)}
+              className="h-9 w-9 items-center justify-center rounded-full border border-line active:opacity-70"
+            >
+              <Trash2 color="#E2574C" size={15} />
+            </Pressable>
+          ) : null}
+        </View>
+      </Card>
+    </Pressable>
+  );
 }
 
 export default function Agenda() {
@@ -158,7 +224,7 @@ export default function Agenda() {
     setComposerOpen(true);
   }
 
-  function openEdit(event: AgendaCalendarEvent & { writable: boolean }) {
+  function openEdit(event: AgendaDayEvent) {
     if (!event.writable || event.allDay) return;
     setEditing(event);
     setTitle(event.title || "");
@@ -166,6 +232,17 @@ export default function Agenda() {
     setEndClock(clockValue(event.end, zone));
     setCalendarId(event.calendarId || null);
     setComposerOpen(true);
+  }
+
+  function confirmDelete(event: AgendaDayEvent) {
+    Alert.alert("Delete event?", event.title || "This event", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => remove.mutate(event.id),
+      },
+    ]);
   }
 
   function closeComposer() {
@@ -209,6 +286,14 @@ export default function Agenda() {
   const remove = useMutation({
     mutationFn: (id: string) => deleteAgendaEvent(id),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["agenda", "board"] }),
+  });
+
+  const toggleBlocksDisabled = useMutation({
+    mutationFn: (temporarilyDisabled: boolean) =>
+      setAgendaBlocksTemporarilyDisabled(temporarilyDisabled),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["agenda", "blocks"] });
+    },
   });
 
   const place = useMutation({
@@ -255,7 +340,22 @@ export default function Agenda() {
   const heading = board.data?.focusLabel || board.data?.dateLabel || "Agenda";
   const saving = create.isPending || update.isPending;
   const saveError = create.error || update.error;
-  const activeBlocks = (blocks.data?.blocks ?? []).filter((b) => b.activeOnDate);
+  const savedBlocks = blocks.data?.blocks;
+  const blocksTemporarilyDisabled = blocks.data?.temporarilyDisabled === true;
+  const days = useMemo(
+    () =>
+      layoutAgendaBoard({
+        view,
+        events,
+        blocks: blocksTemporarilyDisabled ? [] : savedBlocks ?? [],
+        timeZone: zone,
+        focusDate,
+      }),
+    [view, events, savedBlocks, blocksTemporarilyDisabled, zone, focusDate]
+  );
+  const hasBlocks = days.some((day) => day.rows.some((row) => row.kind === "block"));
+  const hasRows = days.some((day) => day.rows.length > 0);
+  const showBlockControls = connected && (savedBlocks?.length ?? 0) > 0;
 
   return (
     <Backdrop>
@@ -349,39 +449,7 @@ export default function Agenda() {
           </View>
         ) : null}
 
-        {connected && activeBlocks.length > 0 ? (
-          <View className="mt-8 px-5">
-            <Label>Time blocks</Label>
-            <Text className="mt-1 text-xs text-faint">
-              Tap a block to drop an Apple Reminder into it.
-            </Text>
-            <View className="mt-3 space-y-2">
-              {activeBlocks.map((block) => (
-                <Pressable
-                  key={block.id}
-                  testID={`agenda-block-${block.id}`}
-                  onPress={() => {
-                    setPlaceBlock(block);
-                    setPlaceReminderId(null);
-                    setPlaceMinutes("30");
-                    setPlaceOpen(true);
-                  }}
-                  className="flex-row items-center rounded-2xl border border-line bg-ink-700 px-3 py-3 active:opacity-80"
-                >
-                  <Clock3 color={BRASS} size={16} />
-                  <View className="ml-3 flex-1">
-                    <Text className="text-sm text-bone">{block.name}</Text>
-                    <Text className="mt-0.5 text-xs text-faint">
-                      {block.start} – {block.end}
-                    </Text>
-                  </View>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        ) : null}
-
-        {!board.isLoading && connected && events.length === 0 ? (
+        {!board.isLoading && connected && !hasRows ? (
           <Empty
             testID="agenda-empty"
             title="Nothing on the board"
@@ -389,52 +457,118 @@ export default function Agenda() {
           />
         ) : null}
 
-        <View className="mt-6 space-y-3 px-5">
-          {events.map((event, index) => (
-            <Animated.View key={event.id || `ev-${index}`} entering={FadeInDown.delay(index * 40)}>
-              <Pressable
-                disabled={!event.writable || event.allDay}
-                onPress={() => openEdit(event)}
-                className="active:opacity-80"
-              >
-                <Card testID={`agenda-event-${event.id}`}>
-                  <View className="flex-row items-start justify-between">
-                    <View className="flex-1 pr-3">
-                      <Text className="text-base leading-6 text-bone">{event.title || "Untitled"}</Text>
-                      <Text className="mt-1 text-xs text-faint">
-                        {event.allDay
-                          ? "All day"
-                          : `${formatClock(event.start, zone)} – ${formatClock(event.end, zone)}`}
-                        {event.calendarTitle ? ` · ${event.calendarTitle}` : ""}
-                      </Text>
-                      {event.location ? (
-                        <Text className="mt-1 text-xs text-muted" numberOfLines={1}>
-                          {event.location}
-                        </Text>
-                      ) : null}
-                    </View>
-                    {event.writable ? (
-                      <Pressable
-                        testID={`agenda-delete-${event.id}`}
-                        onPress={() =>
-                          Alert.alert("Delete event?", event.title || "This event", [
-                            { text: "Cancel", style: "cancel" },
-                            {
-                              text: "Delete",
-                              style: "destructive",
-                              onPress: () => remove.mutate(event.id),
-                            },
-                          ])
-                        }
-                        className="h-9 w-9 items-center justify-center rounded-full border border-line active:opacity-70"
+        {showBlockControls ? (
+          <View className="mt-6 px-5">
+            <Label>Time blocks</Label>
+            <View className="mt-3 flex-row items-center justify-between rounded-2xl border border-line bg-ink-700 px-3 py-3">
+              <View className="mr-3 flex-1">
+                <Text className="text-sm text-bone">Temporarily disable</Text>
+                <Text className="mt-1 text-xs text-faint">
+                  Hide blocks for vacation or travel. Your list stays saved.
+                </Text>
+              </View>
+              <Switch
+                testID="agenda-blocks-temporarily-disabled"
+                value={blocksTemporarilyDisabled}
+                disabled={toggleBlocksDisabled.isPending}
+                onValueChange={(value) => toggleBlocksDisabled.mutate(value)}
+                trackColor={{ false: "#2E343D", true: "rgba(216,165,74,0.45)" }}
+                thumbColor={blocksTemporarilyDisabled ? BRASS : "#8D939E"}
+              />
+            </View>
+            {toggleBlocksDisabled.isError ? (
+              <View className="mt-2">
+                <Notice tone="error">
+                  {desktopErrorMessage(toggleBlocksDisabled.error, "Couldn't update time blocks.")}
+                </Notice>
+              </View>
+            ) : null}
+            {blocksTemporarilyDisabled ? (
+              <Text className="mt-3 text-xs text-warn">
+                Time blocks are off. Agenda is a flat event list until you turn them back on.
+              </Text>
+            ) : hasBlocks ? (
+              <Text className="mt-3 text-xs text-faint">
+                Events sit inside the time blocks they overlap. Tap a block header to drop an Apple Reminder into it.
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        <View className="mt-4 space-y-5 px-5">
+          {days.map((day) => (
+            <View key={day.dayIso}>
+              {view === "week" ? (
+                <Text className="mb-2 text-sm text-brass">
+                  {formatDayLabel(day.dayIso, zone)}
+                  {day.dayIso === focusDate ? " · Selected" : ""}
+                </Text>
+              ) : null}
+              <View className="space-y-3">
+                {day.rows.map((row, index) => {
+                  if (row.kind === "block") {
+                    return (
+                      <Animated.View
+                        key={`block-${day.dayIso}-${row.block.id}`}
+                        entering={FadeInDown.delay(index * 35)}
                       >
-                        <Trash2 color="#E2574C" size={15} />
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </Card>
-              </Pressable>
-            </Animated.View>
+                        <View className="overflow-hidden rounded-2xl border border-brass/25 bg-brass/5">
+                          <Pressable
+                            testID={`agenda-block-${row.block.id}`}
+                            onPress={() => {
+                              setPlaceBlock(row.block);
+                              setPlaceReminderId(null);
+                              setPlaceMinutes("30");
+                              setPlaceOpen(true);
+                            }}
+                            className="flex-row items-center border-b border-brass/15 px-3 py-2.5 active:opacity-80"
+                          >
+                            <Clock3 color={BRASS} size={15} />
+                            <View className="ml-2.5 flex-1 flex-row items-center justify-between">
+                              <Text className="text-xs uppercase tracking-widest text-brass">
+                                {row.block.name}
+                              </Text>
+                              <Text className="text-xs text-faint">
+                                {row.block.start} – {row.block.end}
+                              </Text>
+                            </View>
+                          </Pressable>
+                          <View className="space-y-2 px-2.5 py-2.5">
+                            {row.events.length === 0 ? (
+                              <Text className="px-1 py-1 text-xs text-faint">Open</Text>
+                            ) : (
+                              row.events.map((event) => (
+                                <EventCard
+                                  key={`${row.block.id}-${event.id}`}
+                                  event={event}
+                                  zone={zone}
+                                  compact
+                                  onEdit={openEdit}
+                                  onDelete={confirmDelete}
+                                />
+                              ))
+                            )}
+                          </View>
+                        </View>
+                      </Animated.View>
+                    );
+                  }
+                  return (
+                    <Animated.View
+                      key={`${row.kind}-${row.event.id || index}`}
+                      entering={FadeInDown.delay(index * 35)}
+                    >
+                      <EventCard
+                        event={row.event}
+                        zone={zone}
+                        onEdit={openEdit}
+                        onDelete={confirmDelete}
+                      />
+                    </Animated.View>
+                  );
+                })}
+              </View>
+            </View>
           ))}
         </View>
       </ScrollView>

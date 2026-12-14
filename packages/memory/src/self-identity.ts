@@ -4,6 +4,7 @@
  */
 
 import type { OipLocalMemoryProvider } from "./oip-local/provider.js";
+import { clearSelfEntityCache } from "./oip-local/relationship-recall.js";
 
 function asDid(id: string): string {
   return id.startsWith("did:memory:") ? id : `did:memory:${id}`;
@@ -86,6 +87,7 @@ export async function setSelfPerson(
   provider: OipLocalMemoryProvider,
   personId: string,
 ): Promise<SetSelfPersonResult> {
+  clearSelfEntityCache(provider.rootDir);
   await provider.packages.ensureRoot();
   provider.sqlite.open();
 

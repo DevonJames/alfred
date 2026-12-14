@@ -19,10 +19,12 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startCloudConnect, stopCloudConnect } from "./lib/cloud-connect.js";
 import { endLiveConversation } from "./lib/livekit-session-end.js";
-import { attachSpeechEngine, closeSpeechEngine, isSpeechEngineStack } from "./lib/speech-engine.js";
+import { bindSpeechEngineServer, closeSpeechEngine, isSpeechEngineStack } from "./lib/speech-engine.js";
+import { loadVoiceChoice } from "./lib/voice-choice.js";
 import { startMessageWatcher } from "./lib/message-commitments.js";
 import { applyBrowserChannelFromSettings } from "./lib/x-session.js";
 import { startXIngestScheduler } from "./lib/x-ingest-schedule.js";
+import { demoCompanion } from "./lib/demo-companion.js";
 import { sidecarHostname, sidecarPort, isSidecarMode } from "./lib/sidecar-mode.js";
 import { sidecarRuntimeReady, warmupSidecarMemory } from "./lib/text-session.js";
 import { apiAgendaRouter } from "./routes/api-agenda.js";
@@ -35,27 +37,42 @@ import { remindersUiRouter } from "./routes/reminders-ui.js";
 import { connectRouter } from "./routes/connect.js";
 import { conversationRouter } from "./routes/conversation.js";
 import { conversationsRouter } from "./routes/conversations.js";
+import { financeRouter } from "./routes/finance.js";
 import { fitnessRouter } from "./routes/fitness.js";
 import { apiMedicineRouter } from "./routes/api-medicine.js";
-import { medicineUiRouter } from "./routes/medicine-ui.js";
 import { loadNoteJobs } from "./lib/notes/jobs.js";
 import { resumeInterruptedNoteJobs } from "./lib/notes/service.js";
 import { resolveFfmpeg, resolveFfprobe } from "./lib/notes/audio-chunks.js";
 import { pruneStaleNoteUploads, resumeAssemblingNoteUploads } from "./lib/notes/uploads.js";
 import { apiNotesRouter } from "./routes/api-notes.js";
+import { apiV1NotesRouter } from "./routes/api-v1-notes.js";
 import { memoryRouter } from "./routes/memory.js";
 import { notesUiRouter } from "./routes/notes-ui.js";
 import { pairRouter } from "./routes/pair.js";
 import { publicKnowledgeRouter } from "./routes/public-knowledge.js";
+import { publicCollectionsRouter } from "./routes/public-collections.js";
 import { sessionRouter } from "./routes/session.js";
 import { settingsRouter } from "./routes/settings.js";
+import { setupRouter } from "./routes/setup-ui.js";
+import { exchangeFriendCode, loadFriendCode, resolveFriendBroker } from "./lib/friend-session.js";
+import { startManagedVoice, stopManagedVoice } from "./lib/managed-voice.js";
+import { applyStoredUserName, setupComplete } from "./lib/persona-setup.js";
+import { demoRouter } from "./routes/demo.js";
 import { tokenRouter } from "./routes/token.js";
+import { nvcLiveRouter } from "./routes/nvc-live.js";
+import { intelligenceRouter } from "./routes/intelligence.js";
+import { interfaceSettingsRouter } from "./routes/interface-settings.js";
+import { memorySettingsRouter } from "./routes/memory-settings.js";
+import { voiceSettingsRouter } from "./routes/voice-settings.js";
+import { installCloudModelGuard } from "@alfred/provider-local";
+import { publishInferenceConfig } from "./lib/intelligence/publish.js";
 import { voiceRouter } from "./routes/voice.js";
 import { vectorExplorerRouter } from "./routes/vector-explorer.js";
 
 // Load repo-root .env when started from apps/desktop-client.
 loadEnv({ path: resolve(process.cwd(), "../../.env") });
 loadEnv();
+installCloudModelGuard();
 
 const port = sidecarPort();
 const hostname = sidecarHostname();
@@ -83,6 +100,8 @@ const statusPayload = {
   briefing: "/api/briefing",
   fitnessPlan: "/api/fitness/day-plan",
   fitnessFocus: "/api/fitness/focus",
+  financePlan: "/api/finance/day-plan",
+  financeFocus: "/api/finance/focus",
   medicineSchedule: "/api/medicine/schedule",
   briefingPrefs: "/briefing",
   notes: "/notes",
@@ -94,6 +113,7 @@ const statusPayload = {
 } as const;
 
 app.get("/", async (c) => {
+  if (!(await setupComplete())) return c.redirect("/setup");
   const html = await readFile(resolve(uiDir, "home.html"), "utf8");
   return c.html(html);
 });
@@ -153,34 +173,44 @@ app.get("/health", async (c) => {
   );
 });
 
+app.route("/setup", setupRouter);
 app.route("/connect", connectRouter);
 app.route("/pair", pairRouter);
 
 // Legacy local voice UI token (unauthenticated). iOS uses /api/session/token.
+// Demo mode requires x-demo-secret on GET /api/token.
 app.route("/api", tokenRouter);
+app.route("/api/demo", demoRouter);
+app.route("/api/nvc", nvcLiveRouter);
 
 app.route("/api/session", sessionRouter);
 app.route("/api/conversation", conversationRouter);
 app.route("/api/conversations", conversationsRouter);
 app.route("/api/memory", apiMemoryRouter);
 app.route("/api/notes", apiNotesRouter);
+app.route("/api/v1/notes", apiV1NotesRouter);
 app.route("/api/settings", settingsRouter);
 app.route("/api/public-knowledge", publicKnowledgeRouter);
 app.route("/api/agenda", apiAgendaRouter);
 app.route("/api/fitness", fitnessRouter);
+app.route("/api/finance", financeRouter);
 app.route("/api/medicine", apiMedicineRouter);
 app.route("/api", briefingRouter);
 
 // Local Daily Brief preferences UI (public, like ingest/claim).
 app.route("/briefing", briefingUiRouter);
-app.route("/medicine", medicineUiRouter);
 app.route("/gateway", gatewayUiRouter);
 app.route("/agenda", agendaUiRouter);
 app.route("/reminders", remindersUiRouter);
 app.route("/notes", notesUiRouter);
+app.route("/settings/voice", voiceSettingsRouter);
+app.route("/settings/interface", interfaceSettingsRouter);
+app.route("/settings/memory", memorySettingsRouter);
+app.route("/intelligence", intelligenceRouter);
 
 // Local browser UIs (ingest/graph) stay public; iOS uses authenticated /api/memory.
 app.route("/memory", memoryRouter);
+app.route("/public", publicCollectionsRouter);
 
 // Session-only embedding demo (not written to the memory corpus).
 app.route("/vector-explorer", vectorExplorerRouter);
@@ -201,6 +231,7 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
     return;
   }
   console.log(`ALFRED desktop client listening on http://127.0.0.1:${info.port}`);
+  void bootManagedVoice();
   console.log(`  UI hub:        http://127.0.0.1:${info.port}/`);
   console.log(`  Claim QR:      http://127.0.0.1:${info.port}/connect/claim`);
   console.log(`  Pair:          POST http://127.0.0.1:${info.port}/pair/request`);
@@ -210,10 +241,15 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   console.log(`  Memory ingest: http://127.0.0.1:${info.port}/memory/ingest`);
   console.log(`  Memory graph:  http://127.0.0.1:${info.port}/memory/graph`);
   console.log(`  Graph (beta):  http://127.0.0.1:${info.port}/memory/graph-beta`);
+  console.log(`  Public graph:  http://127.0.0.1:${info.port}/public/@${process.env.ALFRED_PUBLIC_HANDLE?.replace(/^@+/, "") || "devon"}`);
   console.log(`  Vector explorer: http://127.0.0.1:${info.port}/vector-explorer`);
   console.log(`  Briefing:      http://127.0.0.1:${info.port}/api/briefing`);
   console.log(`  Brief prefs:   http://127.0.0.1:${info.port}/briefing`);
   console.log(`  Notes:         http://127.0.0.1:${info.port}/notes`);
+  console.log(`  Intelligence:  http://127.0.0.1:${info.port}/intelligence`);
+  void publishInferenceConfig().catch((err) => {
+    console.warn("[inference] could not publish model mode:", err);
+  });
   console.log(`  Gateway:       http://127.0.0.1:${info.port}/gateway`);
   console.log(`  Agenda:        http://127.0.0.1:${info.port}/agenda`);
   console.log(`  Reminders:     http://127.0.0.1:${info.port}/reminders`);
@@ -230,16 +266,15 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   });
 });
 
-if (isSpeechEngineStack()) {
-  void attachSpeechEngine(server as HttpServer).catch((err) => {
-    console.error("[speech-engine] attach failed:", err);
-  });
-}
+bindSpeechEngineServer(server as HttpServer);
+void loadVoiceChoice().catch((err) => {
+  console.warn("[voice] could not load voice settings:", err);
+});
 
 if ("requestTimeout" in server) {
   server.requestTimeout = LONG_REQUEST_MS;
   server.timeout = LONG_REQUEST_MS;
-  server.headersTimeout = 10 * 60 * 1000;
+  server.headersTimeout = LONG_REQUEST_MS;
 }
 
 server.on("error", (err: NodeJS.ErrnoException) => {
@@ -268,8 +303,8 @@ if (!sidecar) {
 void applyBrowserChannelFromSettings().catch((err) => {
   console.warn("[browser] could not load ingest browser setting:", err);
 });
-const stopXIngest = startXIngestScheduler();
-startMessageWatcher();
+const stopXIngest = demoCompanion() ? () => undefined : startXIngestScheduler();
+if (!demoCompanion()) startMessageWatcher();
 void loadNoteJobs()
   .then(() => resumeInterruptedNoteJobs())
   .catch((err) => console.error("[notes] resume failed:", err));
@@ -295,8 +330,34 @@ async function warnNotesRuntime(): Promise<void> {
   }
 }
 
+async function bootManagedVoice(): Promise<void> {
+  if (process.env.ALFRED_MANAGED_VOICE !== "1") return;
+  await applyStoredUserName();
+  if (!(await setupComplete())) {
+    console.log("  Setup: open http://127.0.0.1:" + port + "/setup");
+    return;
+  }
+  if (!(await resolveFriendBroker())) {
+    process.env.ALFRED_VOICE_STACK = process.env.ALFRED_VOICE_STACK || "live";
+    startManagedVoice();
+    return;
+  }
+  const code = await loadFriendCode();
+  if (!code) {
+    console.log("  Friend code missing. Finish setup before Talk.");
+    return;
+  }
+  try {
+    await exchangeFriendCode(code);
+    startManagedVoice();
+  } catch (err) {
+    console.error("[friend] model access was not granted:", err instanceof Error ? err.message : err);
+  }
+}
+
 function shutdown(signal: string) {
   console.log(`\nShutting down (${signal})…`);
+  stopManagedVoice();
   stopXIngest();
   stopCloudConnect();
   void closeSpeechEngine();

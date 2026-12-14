@@ -8,7 +8,7 @@
 
 import { preparePhotoForVision } from "./photo-heic.js";
 
-export type PhotoVisionBackend = "grok" | "openai";
+export type PhotoVisionBackend = "grok" | "openai" | "local";
 
 export interface PhotoAnalysis {
   backend: PhotoVisionBackend;
@@ -262,6 +262,28 @@ export async function analyzePhoto(opts: {
   });
   const mimeType = prepared.mimeType;
   const bytes = prepared.bytes;
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${bytes.toString("base64")}`, detail: "high" } },
+            { type: "text", text: PHOTO_VISION_PROMPT },
+          ],
+        },
+      ],
+      temperature: 0.2,
+      timeoutMs: 120_000,
+    });
+    if (local !== undefined) {
+      return normalizePhotoAnalysis(parseJsonFromResponse(local), local, "local", "local");
+    }
+  } catch (err) {
+    throw visionError(opts.filename, err);
+  }
+
   const grokKey = grokApiKey();
   const openaiKey = openaiApiKey();
   if (!grokKey && !openaiKey) {

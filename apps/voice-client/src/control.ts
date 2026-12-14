@@ -5,9 +5,25 @@ export type UiLayout = "voice" | "chat";
 export type UiCommand =
   | { type: "layout"; layout: UiLayout }
   | { type: "dictate"; active: boolean }
-  | { type: "text"; text: string }
+  | {
+      type: "text";
+      text: string;
+      modelId?: string;
+      memoryScope?: { projectId?: string; mode?: "global" | "none" };
+    }
+  | { type: "model"; modelId: string }
+  | { type: "memory-scope"; memoryScope?: { projectId?: string; mode?: "global" | "none" } }
   | { type: "stop" }
-  | { type: "mute"; muted: boolean };
+  | { type: "mute"; muted: boolean }
+  | {
+      type: "nvc";
+      action: "start" | "end" | "configure" | "help";
+      mode?: "coach-demo" | "me-practice" | "live";
+      heat?: "mild" | "warm" | "hot";
+      beginner?: boolean;
+      topic?: string;
+      topicSource?: "user" | "alfred";
+    };
 
 const CHANNEL = "alfred.control";
 

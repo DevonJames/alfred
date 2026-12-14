@@ -1,15 +1,26 @@
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
 import {
   defaultOipMemoryRoot,
+  extractDocxText,
+  extractEpubText,
   ingestDocument,
   ingestKnowledgeDocument,
   ingestPhotos,
   mergeAlfredMemoryBundle,
   OIP_LOCAL_MEMORY_PROVIDER_ID,
   photoMimeFromFilename,
+  readRtfdPackageBytes,
   type AlfredMemoryMergeReport,
   type KnowledgeIngestResult,
 } from "@alfred/memory";
-import { extractPdfText, extractPlainText, kindFromFilename } from "./text-extract.js";
+import {
+  extractPdfText,
+  extractPlainText,
+  isDocumentFileKind,
+  kindFromFilename,
+  kindFromFilenameAndBytes,
+} from "./text-extract.js";
 
 export type IngestUploadMode = "knowledge" | "document" | "node-bundle" | "photo";
 
@@ -42,6 +53,42 @@ export type IngestFileResult =
       merge: AlfredMemoryMergeReport;
     };
 
+export async function readLocalIngestFile(filePath: string): Promise<{ filename: string; bytes: Buffer }> {
+  const resolved = path.resolve(filePath);
+  const filename = path.basename(resolved);
+  const info = await stat(resolved);
+  if (info.isDirectory()) {
+    if (kindFromFilename(filename) !== "rtfd") {
+      throw new Error(
+        "That folder is not an RTFD package. Watch it under Markdown folders instead.",
+      );
+    }
+    return { filename, bytes: await readRtfdPackageBytes(resolved) };
+  }
+  if (!info.isFile()) {
+    throw new Error(`Not a readable file: ${resolved}`);
+  }
+  return { filename, bytes: await readFile(resolved) };
+}
+
+export async function ingestLocalDiskFile(opts: {
+  filePath: string;
+  mode?: IngestUploadMode;
+  profileId?: string;
+  providerId?: string;
+  label?: string;
+}): Promise<IngestFileResult> {
+  const { filename, bytes } = await readLocalIngestFile(opts.filePath);
+  return ingestUploadedFile({
+    filename,
+    bytes,
+    mode: opts.mode,
+    profileId: opts.profileId,
+    providerId: opts.providerId,
+    label: opts.label,
+  });
+}
+
 export async function ingestUploadedFile(opts: {
   filename: string;
   bytes: Buffer;
@@ -49,16 +96,18 @@ export async function ingestUploadedFile(opts: {
   profileId?: string;
   providerId?: string;
   label?: string;
+  projectIds?: string[];
 }): Promise<IngestFileResult> {
   const mode = opts.mode ?? "knowledge";
-  if (mode === "document") {
-    return ingestDocumentFile(opts);
-  }
   if (mode === "photo") {
     return ingestPhotoFile(opts);
   }
   if (mode === "node-bundle") {
     return ingestNodeBundleFile(opts);
+  }
+  const kind = kindFromFilenameAndBytes(opts.filename, opts.bytes);
+  if (mode === "document" || kind === "pdf" || kind === "docx" || kind === "epub") {
+    return ingestDocumentFile(opts);
   }
   return ingestTextFile(opts);
 }
@@ -68,16 +117,18 @@ export async function ingestTextFile(opts: {
   bytes: Buffer;
   profileId?: string;
   providerId?: string;
+  label?: string;
+  projectIds?: string[];
 }): Promise<IngestFileResult> {
-  const kind = kindFromFilename(opts.filename);
-  if (kind === "pdf") {
-    throw new Error(`PDF files require Document ingest mode: ${opts.filename}`);
+  const kind = kindFromFilenameAndBytes(opts.filename, opts.bytes);
+  if (kind === "pdf" || kind === "docx" || kind === "epub") {
+    throw new Error(`PDF, Word, and EPUB files require Document ingest mode: ${opts.filename}`);
   }
   if (kind === "image") {
     throw new Error(`Photos require Photo ingest mode: ${opts.filename}`);
   }
   if (kind === "unknown") {
-    throw new Error(`Unsupported file type (use .txt, .md, .rtf, or .json): ${opts.filename}`);
+    throw new Error(`Unsupported file type (use .txt, .md, .rtf, .rtfd, or .json): ${opts.filename}`);
   }
 
   let text: string;
@@ -97,6 +148,8 @@ export async function ingestTextFile(opts: {
     profileId: opts.profileId,
     providerId:
       opts.providerId ?? process.env.ALFRED_MEMORY_PROVIDER_ID ?? OIP_LOCAL_MEMORY_PROVIDER_ID,
+    label: opts.label,
+    projectIds: opts.projectIds,
   });
 
   return {
@@ -112,13 +165,24 @@ export async function ingestDocumentFile(opts: {
   bytes: Buffer;
   profileId?: string;
   providerId?: string;
+  label?: string;
+  projectIds?: string[];
 }): Promise<IngestFileResult> {
-  const kind = kindFromFilename(opts.filename);
-  if (kind !== "pdf") {
-    throw new Error(`Document mode accepts PDF files (.pdf): ${opts.filename}`);
+  const kind = kindFromFilenameAndBytes(opts.filename, opts.bytes);
+  if (!isDocumentFileKind(kind)) {
+    throw new Error(
+      `Document mode accepts PDF, Word, EPUB, Markdown, text, and RTF files (.pdf, .docx, .epub, .md, .txt, .rtf): ${opts.filename}`,
+    );
   }
 
-  const extracted = await extractPdfText(opts.bytes);
+  const extracted =
+    kind === "pdf"
+      ? await extractPdfText(opts.bytes)
+      : kind === "docx"
+        ? { text: extractDocxText(opts.bytes), pages: undefined as string[] | undefined }
+        : kind === "epub"
+          ? { text: extractEpubText(opts.bytes), pages: undefined as string[] | undefined }
+          : { text: extractPlainText(opts.bytes, opts.filename).text, pages: undefined as string[] | undefined };
   const result = await ingestDocument({
     filename: opts.filename,
     bytes: opts.bytes,
@@ -127,6 +191,8 @@ export async function ingestDocumentFile(opts: {
     profileId: opts.profileId,
     providerId:
       opts.providerId ?? process.env.ALFRED_MEMORY_PROVIDER_ID ?? OIP_LOCAL_MEMORY_PROVIDER_ID,
+    label: opts.label,
+    projectIds: opts.projectIds,
   });
 
   return {
@@ -143,12 +209,14 @@ export async function ingestPhotoFile(opts: {
   profileId?: string;
   providerId?: string;
   label?: string;
+  projectIds?: string[];
 }): Promise<IngestFileResult> {
   return ingestPhotoFiles({
     files: [{ filename: opts.filename, bytes: opts.bytes }],
     profileId: opts.profileId,
     providerId: opts.providerId,
     label: opts.label,
+    projectIds: opts.projectIds,
   });
 }
 
@@ -157,6 +225,7 @@ export async function ingestPhotoFiles(opts: {
   profileId?: string;
   providerId?: string;
   label?: string;
+  projectIds?: string[];
 }): Promise<IngestFileResult> {
   if (!opts.files.length) {
     throw new Error("Photo mode requires at least one image");
@@ -178,6 +247,7 @@ export async function ingestPhotoFiles(opts: {
       mimeType: photoMimeFromFilename(file.filename),
     })),
     label: opts.label,
+    projectIds: opts.projectIds,
     profileId: opts.profileId,
     providerId,
   });

@@ -9,6 +9,7 @@ Index of `docs/`. Product code in this repo is the source of truth when a note a
 | [../README.md](../README.md) | Setup, `make alfred`, desktop URLs, dual memory, commands |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Conversation Core, LiveKit-as-transport, dual memory, desktop/iOS |
 | [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) | M1 / M2 / post-M2 shipped / M3 next |
+| [mcp-client-initial-plan.md](./mcp-client-initial-plan.md) | Plan: user-added MCP servers as Alfred tools. Not built |
 | [DECISIONS.md](./DECISIONS.md) | ADRs |
 
 ## Product requirements

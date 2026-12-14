@@ -236,3 +236,43 @@ export function matchesDateHaystack(haystack: string, query: string): boolean {
 
   return forms.some((f) => hay.includes(f));
 }
+
+/** Local calendar YYYY-MM-DD for an ISO timestamp (not the UTC date prefix). */
+export function calendarDayKey(iso: string | null | undefined): string {
+  const raw = String(iso ?? "").trim();
+  if (!raw) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function isoOnCalendarDay(iso: string | null | undefined, dayKey: string): boolean {
+  const want = String(dayKey ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(want)) return false;
+  return calendarDayKey(iso) === want;
+}
+
+export interface CalendarDayRange {
+  start?: string | null;
+  end?: string | null;
+}
+
+/** Inclusive local-day range. Empty start/end means unbounded on that side. */
+export function isoInCalendarRange(
+  iso: string | null | undefined,
+  range: CalendarDayRange | null | undefined,
+): boolean {
+  if (!range) return true;
+  const start = String(range.start ?? "").trim();
+  const end = String(range.end ?? "").trim();
+  if (!start && !end) return true;
+  const day = calendarDayKey(iso);
+  if (!day) return false;
+  if (start && day < start) return false;
+  if (end && day > end) return false;
+  return true;
+}

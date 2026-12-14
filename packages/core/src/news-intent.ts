@@ -1,3 +1,5 @@
+import { isChatUtterance } from "./lookup-gate.js";
+
 export type NewsIntent =
   | { kind: "headlines" }
   | { kind: "article"; index?: number; match?: string };
@@ -8,8 +10,13 @@ const TALKING_ABOUT_TOOL =
 const HEADLINES_ASK =
   /\b((what('?s| is)\s+(in\s+)?(the\s+)?news)|(any\s+(news|headlines))|(news\s+(headlines|update|rundown|brief))|(top\s+headlines)|((give|read|tell)\s+me\s+(the\s+)?(news|headlines))|(catch\s+me\s+up\s+on\s+(the\s+)?news)|(what('?s| is)\s+happening\s+(in\s+the\s+news|today\s+in\s+the\s+news)))\b/i;
 
+const NEWS_NOUN = /\b(headlines?|stor(?:y|ies)|articles?)\b/i;
+
+const MEMORY_CONTEXT =
+  /\b(memor(?:y|ies)|notes?\b|ingested|technique|document|book)\b/i;
+
 const ARTICLE_CUE =
-  /\b((tell|read|give)\s+me\s+more|(dig|go)\s+(deeper|into)|(more\s+(about|on|detail))|(summarize|summary|expand|open|fetch|pull\s+up)|(what('?s| is)\s+(that|this|the)\s+(one|story|article|headline)\s+about)|(read\s+(that|this|the)\s+(one|story|article|headline)))\b/i;
+  /\b((tell|read|give)\s+me\s+more|(dig|go)\s+(deeper|into)|(more\s+(about|on|detail))|(summarize|summary)\s+(the\s+)?(headline|story|article)|(what('?s| is)\s+(that|this|the)\s+(one|story|article|headline)\s+about)|(read\s+(that|this|the)\s+(one|story|article|headline)))\b/i;
 
 const ORDINAL: Record<string, number> = {
   first: 1,
@@ -90,16 +97,24 @@ export function looksLikeNewsTask(text: string): boolean {
  */
 export function parseNewsIntent(text: string): NewsIntent | null {
   const raw = text.trim();
-  if (!raw || TALKING_ABOUT_TOOL.test(raw)) return null;
+  if (!raw || isChatUtterance(raw) || TALKING_ABOUT_TOOL.test(raw)) return null;
 
   if (HEADLINES_ASK.test(raw) && !ARTICLE_CUE.test(raw)) {
     return { kind: "headlines" };
   }
 
-  if (ARTICLE_CUE.test(raw) || /\b(headline|story|article)\b/i.test(raw)) {
+  // "summary of the technique in your memories" is not a headline follow-up.
+  if (MEMORY_CONTEXT.test(raw) && !NEWS_NOUN.test(raw)) return null;
+
+  const newsNoun = NEWS_NOUN.test(raw);
+  const articleCue = ARTICLE_CUE.test(raw);
+  // Long "tell me more about <topic>" without a news noun is ordinary chat.
+  if (!newsNoun && raw.length > 48) return null;
+
+  if (articleCue || newsNoun) {
     const index = extractHeadlineIndex(raw);
     const match = extractHeadlineMatch(raw);
-    if (index != null || match || ARTICLE_CUE.test(raw)) {
+    if (index != null || match || articleCue) {
       return {
         kind: "article",
         ...(index != null ? { index } : {}),

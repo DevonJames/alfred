@@ -1,4 +1,5 @@
 import { formatAgendaMarkdown, formatAgendaSpeech } from "./agenda.js";
+import { formatFinanceMarkdown } from "./finance.js";
 import { formatFitnessMarkdown } from "./fitness.js";
 import { formatMedicineMarkdown } from "./medicine.js";
 import type { BriefingData } from "./types.js";
@@ -18,6 +19,7 @@ import {
   speakWallClock,
   speakWeekday,
 } from "./speech.js";
+import { formatCommuteLine } from "./commute.js";
 import { formatWeatherMarkdown, formatWeatherSpeech } from "./weather.js";
 import { formatXIngestMarkdown } from "./x-ingest.js";
 
@@ -51,11 +53,13 @@ export function formatBriefingForSpeech(
 
   if (data.weather) parts.push(formatWeatherSpeech(data.weather));
   else if (data.weatherText) parts.push(data.weatherText);
+  if (data.commuteText) parts.push(data.commuteText);
 
   const agenda = data.agendaText ?? (data.agenda ? formatAgendaSpeech(data.agenda, timezone) : null);
   if (agenda) parts.push(agenda);
 
   if (data.fitnessText) parts.push(data.fitnessText);
+  if (data.financeText) parts.push(data.financeText);
   if (data.medicineText) parts.push(data.medicineText);
 
   // Personal follow-ups right after the agenda, before markets / news.
@@ -107,8 +111,10 @@ export function formatBriefingAsMarkdown(
   const timezone = opts?.timezone ?? "America/Los_Angeles";
   const sections: string[] = [`# Daily Briefing — ${data.date}`, "", data.greeting];
   if (data.weather) sections.push("", formatWeatherMarkdown(data.weather));
+  if (data.commute) sections.push("", "**Commute**", "", `- ${formatCommuteLine(data.commute)}`);
   if (data.agenda) sections.push("", formatAgendaMarkdown(data.agenda, timezone));
   if (data.fitness) sections.push("", formatFitnessMarkdown(data.fitness));
+  if (data.finance) sections.push("", formatFinanceMarkdown(data.finance));
   if (data.medicine?.length) sections.push("", formatMedicineMarkdown(data.medicine));
   if (data.taskReminders?.length) sections.push("", formatTaskMarkdown(data.taskReminders));
   else if (data.reminders.length) sections.push("", formatRemindersMarkdown(data.reminders));

@@ -4,6 +4,7 @@ import {
   type AudioNoteMetadata,
   type AudioNoteTemplate,
 } from "@alfred/memory";
+import { completeChatIfLocal } from "@alfred/provider-local";
 
 const GROK_API_URL = "https://api.x.ai/v1/chat/completions";
 const OPENAI_API_URL = "https://api.openai.com/v1/chat/completions";
@@ -134,6 +135,61 @@ PHOTOS TAKEN DURING THE RECORDING:
 These stills (often slides, whiteboards, or documents) were captured at the timestamps below. Treat their OCR text and analysis as part of the conversation. Fold facts, names, numbers, and action items from the images into the summary, takeaways, next steps, and open questions.
 
 ${photoContext.trim()}`
+    : ""
+}
+
+JSON RESPONSE:`;
+}
+
+export function buildExpandPrompt(opts: {
+  text: string;
+  noteType: string;
+  participants?: string[];
+  photoContext?: string;
+  briefSummary?: string;
+  briefTakeaways?: string[];
+}): string {
+  const participantsList = opts.participants?.length ? opts.participants.join(", ") : "unknown";
+  const brief = [
+    opts.briefSummary?.trim() ? `Brief summary:\n${opts.briefSummary.trim()}` : "",
+    opts.briefTakeaways?.length ? `Brief takeaways:\n${opts.briefTakeaways.map((item) => `- ${item}`).join("\n")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  return `Write a longer companion summary for this ${opts.noteType} note. Participants: ${participantsList}.
+
+The note already has a short executive summary and a short takeaway list. Those stay on the note as the default Brief view. Your job is the Expanded view: more complete, still faithful, not a rewrite that replaces the brief.
+
+${brief ? `${brief}\n\n` : ""}REQUIREMENTS:
+- Cover the full arc of the conversation, not just the headline.
+- Keep names, numbers, decisions, disagreements, and constraints that a later reader would need.
+- Use the transcript (and stills, if provided). Do not invent facts that are not supported.
+- If the brief missed something important, include it here.
+- Do not contradict the brief unless the transcript clearly corrects it.
+
+FORMAT YOUR RESPONSE AS A JSON OBJECT WITH THIS EXACT STRUCTURE:
+{
+  "summary": "A longer narrative summary",
+  "takeaways": ["specific takeaway 1", "specific takeaway 2"]
+}
+
+IMPORTANT:
+- Return ONLY valid JSON, no other text
+- summary should be 3-6 short paragraphs, or about 8-15 sentences. Write in prose, not bullets.
+- takeaways should be 8-15 specific points. More granular than the brief list. Each point should stand alone.
+- Do not include nextSteps, openQuestions, or attendees.
+
+TRANSCRIPT:
+${opts.text}
+${
+  opts.photoContext?.trim()
+    ? `
+
+PHOTOS TAKEN DURING THE RECORDING:
+These stills (often slides, whiteboards, or documents) were captured at the timestamps below. Fold facts, names, numbers, and decisions from the images into the expanded summary and takeaways.
+
+${opts.photoContext.trim()}`
     : ""
 }
 
@@ -283,6 +339,21 @@ async function summarizeOnce(opts: {
   fallback: AudioNoteTemplate;
 }): Promise<AudioNoteMetadata> {
   const prompt = buildPrompt(opts.text, opts.noteType, opts.participants ?? [], opts.photoContext ?? "");
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        { role: "system", content: "You are a helpful assistant that summarizes meeting notes. Return only valid JSON." },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+      json: true,
+      timeoutMs: 600_000,
+    });
+    if (local) return parseNoteSummary(local, opts.fallback);
+  } catch (err) {
+    console.error("[notes] local summarization failed:", err);
+    return { ...emptyAudioNoteMetadata(opts.fallback), summary: opts.text.trim().slice(0, 280) };
+  }
   const grok = grokKey();
   const openai = openaiKey();
   const grokModel = process.env.ALFRED_NOTES_GROK_MODEL?.trim() || "grok-4-fast-reasoning";
@@ -328,4 +399,91 @@ async function summarizeOnce(opts: {
     ...emptyAudioNoteMetadata(opts.fallback),
     summary: opts.text.trim().slice(0, 280),
   };
+}
+
+export async function expandAudioNote(opts: {
+  text: string;
+  noteType: string;
+  participants?: string[];
+  photoContext?: string;
+  briefSummary?: string;
+  briefTakeaways?: string[];
+}): Promise<{ summary: string; takeaways: string[] }> {
+  const fallback = (AUDIO_NOTE_TEMPLATES as readonly string[]).includes(opts.noteType)
+    ? (opts.noteType as AudioNoteTemplate)
+    : "freeform";
+  if (!opts.text.trim()) {
+    return { summary: "", takeaways: [] };
+  }
+
+  const prompt = buildExpandPrompt(opts);
+  const grok = grokKey();
+  const openai = openaiKey();
+  const grokModel = process.env.ALFRED_NOTES_GROK_MODEL?.trim() || "grok-4-fast-reasoning";
+  const openaiModel = process.env.ALFRED_NOTES_OPENAI_MODEL?.trim() || "gpt-4o";
+
+  const parse = (raw: string) => {
+    const parsed = parseNoteSummary(raw, fallback);
+    return {
+      summary: parsed.summary.trim(),
+      takeaways: parsed.takeaways.map((item) => item.trim()).filter(Boolean),
+    };
+  };
+
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        { role: "system", content: "You expand meeting notes. Return only valid JSON." },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+      json: true,
+      timeoutMs: 600_000,
+    });
+    if (local) return parse(local);
+  } catch (err) {
+    console.error("[notes] local expand failed:", err);
+    return { summary: opts.briefSummary || "", takeaways: opts.briefTakeaways ?? [] };
+  }
+
+  try {
+    if (grok) {
+      return parse(
+        await completeChat({
+          url: GROK_API_URL,
+          apiKey: grok,
+          model: grokModel,
+          prompt,
+        }),
+      );
+    }
+    if (openai) {
+      return parse(
+        await completeChat({
+          url: OPENAI_API_URL,
+          apiKey: openai,
+          model: openaiModel,
+          prompt,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("[notes] expanded summarization failed:", err);
+    if (grok && openai) {
+      try {
+        return parse(
+          await completeChat({
+            url: OPENAI_API_URL,
+            apiKey: openai,
+            model: openaiModel,
+            prompt,
+          }),
+        );
+      } catch (err2) {
+        console.error("[notes] expanded summarization fallback failed:", err2);
+      }
+    }
+  }
+
+  throw new Error("Couldn't expand that note. Check GROK_API_KEY or OPENAI_API_KEY.");
 }

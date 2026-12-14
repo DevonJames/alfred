@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 import { emptyExtraction } from "./extract.js";
 import { ingestDocsFolders } from "./ingest.js";
@@ -149,6 +150,11 @@ Pairing uses a QR claim flow.
     await mkdir(docs, { recursive: true });
     await writeFile(path.join(docs, "plain.txt"), "Devon prefers short answers.\n");
     await writeFile(path.join(docs, "letter.rtf"), "{\\rtf1\\ansi Pairing uses a QR claim flow.\\par}");
+    await mkdir(path.join(docs, "clipping.rtfd"), { recursive: true });
+    await writeFile(
+      path.join(docs, "clipping.rtfd", "TXT.rtf"),
+      "{\\rtf1\\ansi Devon clipped this note.\\par}",
+    );
     await writeFile(path.join(docs, "brief.pdf"), minimalPdf("Alfred stores memories as OIP packages."));
 
     await addDocsSource("p", { path: docs, label: "Mixed notes" });
@@ -158,12 +164,56 @@ Pairing uses a QR claim flow.
       provider,
       extractor: async () => emptyExtraction(),
     });
-    expect(run.processed.map((p) => p.relPath).sort()).toEqual(["brief.pdf", "letter.rtf", "plain.txt"]);
+    expect(run.processed.map((p) => p.relPath).sort()).toEqual([
+      "brief.pdf",
+      "clipping.rtfd",
+      "letter.rtf",
+      "plain.txt",
+    ]);
     expect(run.processed.every((p) => p.status === "ingested")).toBe(true);
     expect(provider.sqlite.findBySearchSubstring("short answers").length).toBeGreaterThan(0);
     expect(provider.sqlite.findBySearchSubstring("QR claim flow").length).toBeGreaterThan(0);
+    expect(provider.sqlite.findBySearchSubstring("clipped this note").length).toBeGreaterThan(0);
     expect(provider.sqlite.findBySearchSubstring("OIP packages").length).toBeGreaterThan(0);
     expect(provider.sqlite.findBySearchSubstring("rtf1").length).toBe(0);
+  });
+
+  it("ingests an epub as heading chunks linked to the folder", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "alfred-docsepub-"));
+    dirs.push(dir);
+    process.env.ALFRED_X_INGEST_DIR = path.join(dir, "ingest");
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(dir, "oip");
+
+    const docs = path.join(dir, "docs");
+    await mkdir(docs, { recursive: true });
+    const packed = zipSync({
+      "META-INF/container.xml": new TextEncoder().encode(
+        `<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`,
+      ),
+      "content.opf": new TextEncoder().encode(
+        `<package><manifest>
+          <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="c1"/></spine></package>`,
+      ),
+      "c1.xhtml": new TextEncoder().encode(
+        `<html><body><h1>The River</h1><p>The river was wide at dusk.</p></body></html>`,
+      ),
+    });
+    await writeFile(path.join(docs, "river.epub"), Buffer.from(packed));
+
+    await addDocsSource("p", { path: docs, label: "Novels" });
+    const provider = new OipLocalMemoryProvider(path.join(dir, "oip"));
+    const run = await ingestDocsFolders({
+      profileId: "p",
+      provider,
+      extractor: async () => emptyExtraction(),
+    });
+    expect(run.processed).toEqual([
+      expect.objectContaining({ relPath: "river.epub", status: "ingested", sections: 1 }),
+    ]);
+    expect(provider.sqlite.findBySearchSubstring("river was wide").length).toBeGreaterThan(0);
+    const file = await provider.resolveRef(run.processed[0]!.fileDid!);
+    expect(file?.drefs?.isPartOf).toBeTruthy();
   });
 });
 

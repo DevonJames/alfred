@@ -236,3 +236,274 @@ export async function splitAudioForStt(opts: {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+export interface NoteVideoAudioClip {
+  bytes: Buffer;
+  filename: string;
+  offsetSeconds: number;
+  durationSeconds: number;
+  audioFileOffsetSeconds?: number;
+}
+
+export function unstitchedAudioOffset(
+  clip: Pick<NoteVideoAudioClip, "offsetSeconds" | "durationSeconds" | "audioFileOffsetSeconds">,
+  all: Array<Pick<NoteVideoAudioClip, "offsetSeconds" | "durationSeconds" | "audioFileOffsetSeconds">>,
+): number {
+  if (typeof clip.audioFileOffsetSeconds === "number" && Number.isFinite(clip.audioFileOffsetSeconds)) {
+    return Math.max(0, clip.audioFileOffsetSeconds);
+  }
+  const prior = all
+    .filter((item) => item !== clip && item.offsetSeconds < clip.offsetSeconds)
+    .reduce((sum, item) => sum + Math.max(0, item.durationSeconds || 0), 0);
+  return Math.max(0, clip.offsetSeconds - prior);
+}
+
+export function stitchInsertPlan(
+  clips: Array<Pick<NoteVideoAudioClip, "offsetSeconds" | "durationSeconds" | "audioFileOffsetSeconds">>,
+): Array<{ index: number; insertAt: number; durationSeconds: number }> {
+  const indexed = clips.map((clip, index) => ({ clip, index }));
+  indexed.sort((a, b) => unstitchedAudioOffset(a.clip, clips) - unstitchedAudioOffset(b.clip, clips));
+  let shift = 0;
+  return indexed.map(({ clip, index }) => {
+    const insertAt = unstitchedAudioOffset(clip, clips) + shift;
+    const durationSeconds = Math.max(0, clip.durationSeconds || 0);
+    shift += durationSeconds;
+    return { index, insertAt, durationSeconds };
+  });
+}
+
+async function writeTempMedia(dir: string, filename: string, bytes: Buffer): Promise<string> {
+  const ext = path.extname(filename).toLowerCase() || ".bin";
+  const safe = `media-${Math.random().toString(16).slice(2)}${ext}`;
+  const dest = path.join(dir, safe);
+  await writeFile(dest, bytes);
+  return dest;
+}
+
+export async function extractMediaAudioWav(bytes: Buffer, filename: string): Promise<Buffer | null> {
+  const ffmpeg = await resolveFfmpeg();
+  if (!ffmpeg) return null;
+  const dir = await mkdtemp(path.join(tmpdir(), "alfred-vid-audio-"));
+  try {
+    const inputPath = await writeTempMedia(dir, filename, bytes);
+    const outputPath = path.join(dir, "audio.wav");
+    await execFileAsync(
+      ffmpeg,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        inputPath,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        outputPath,
+      ],
+      { timeout: 5 * 60 * 1000 },
+    );
+    const wav = await readFile(outputPath);
+    return wav.length > 44 ? wav : null;
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+export async function extractVideoFirstFrame(
+  bytes: Buffer,
+  filename: string,
+): Promise<{ bytes: Buffer; filename: string; mimeType: string } | null> {
+  const ffmpeg = await resolveFfmpeg();
+  if (!ffmpeg) return null;
+  const dir = await mkdtemp(path.join(tmpdir(), "alfred-vid-frame-"));
+  try {
+    const inputPath = await writeTempMedia(dir, filename, bytes);
+    const outputPath = path.join(dir, "frame.jpg");
+    await execFileAsync(
+      ffmpeg,
+      ["-hide_banner", "-loglevel", "error", "-y", "-i", inputPath, "-frames:v", "1", "-q:v", "3", outputPath],
+      { timeout: 60_000 },
+    );
+    const frame = await readFile(outputPath);
+    return frame.length > 32 ? { bytes: frame, filename: "video-frame.jpg", mimeType: "image/jpeg" } : null;
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function makeSilenceWav(ffmpeg: string, seconds: number, dest: string): Promise<void> {
+  const duration = Math.max(0.05, seconds);
+  await execFileAsync(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `anullsrc=r=16000:cl=mono`,
+      "-t",
+      duration.toFixed(3),
+      "-c:a",
+      "pcm_s16le",
+      dest,
+    ],
+    { timeout: 30_000 },
+  );
+}
+
+async function toMonoWav(ffmpeg: string, inputPath: string, dest: string): Promise<void> {
+  await execFileAsync(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      inputPath,
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      "-c:a",
+      "pcm_s16le",
+      dest,
+    ],
+    { timeout: 10 * 60 * 1000 },
+  );
+}
+
+async function spliceWavAt(
+  ffmpeg: string,
+  basePath: string,
+  insertPath: string,
+  offsetSeconds: number,
+  dest: string,
+): Promise<void> {
+  const dir = path.dirname(dest);
+  const part1 = path.join(dir, `part1-${path.basename(dest)}`);
+  const part2 = path.join(dir, `part2-${path.basename(dest)}`);
+  const listPath = path.join(dir, `concat-${path.basename(dest)}.txt`);
+  const duration = (await probeAudioDurationSeconds(await readFile(basePath), path.basename(basePath))) ?? 0;
+  const offset = Math.max(0, offsetSeconds);
+  const pieces: string[] = [];
+
+  if (offset > 0.02 && duration > 0.02) {
+    await execFileAsync(
+      ffmpeg,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        basePath,
+        "-t",
+        Math.min(offset, duration).toFixed(3),
+        "-c:a",
+        "pcm_s16le",
+        part1,
+      ],
+      { timeout: 10 * 60 * 1000 },
+    );
+    pieces.push(part1);
+  }
+  pieces.push(insertPath);
+  if (offset < duration - 0.02) {
+    await execFileAsync(
+      ffmpeg,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        offset.toFixed(3),
+        "-i",
+        basePath,
+        "-c:a",
+        "pcm_s16le",
+        part2,
+      ],
+      { timeout: 10 * 60 * 1000 },
+    );
+    pieces.push(part2);
+  }
+  await writeFile(
+    listPath,
+    pieces.map((item) => `file '${item.replace(/'/g, "'\\''")}'`).join("\n"),
+  );
+  await execFileAsync(
+    ffmpeg,
+    ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", dest],
+    { timeout: 10 * 60 * 1000 },
+  );
+}
+
+export async function stitchVideoAudioClips(opts: {
+  noteBytes: Buffer;
+  noteFilename: string;
+  clips: NoteVideoAudioClip[];
+}): Promise<{ bytes: Buffer; filename: string; mimeType: string; durationSeconds: number | null } | null> {
+  if (!opts.clips.length) return null;
+  const ffmpeg = await resolveFfmpeg();
+  if (!ffmpeg) {
+    console.warn("[notes] ffmpeg not found; leaving video audio unstitched");
+    return null;
+  }
+
+  const dir = await mkdtemp(path.join(tmpdir(), "alfred-vid-stitch-"));
+  try {
+    const noteInput = await writeTempMedia(dir, opts.noteFilename, opts.noteBytes);
+    let current = path.join(dir, "note.wav");
+    await toMonoWav(ffmpeg, noteInput, current);
+
+    const plan = stitchInsertPlan(opts.clips);
+    let shift = 0;
+    for (const step of plan) {
+      const clip = opts.clips[step.index];
+      if (!clip) continue;
+      const extracted = await extractMediaAudioWav(clip.bytes, clip.filename);
+      const insertPath = path.join(dir, `insert-${step.index}.wav`);
+      if (extracted) {
+        await writeFile(insertPath, extracted);
+      } else {
+        const seconds = step.durationSeconds || (await probeAudioDurationSeconds(clip.bytes, clip.filename)) || 0.5;
+        await makeSilenceWav(ffmpeg, seconds, insertPath);
+      }
+      const actualDuration =
+        (await probeAudioDurationSeconds(await readFile(insertPath), "insert.wav")) ?? step.durationSeconds;
+      const insertAt = unstitchedAudioOffset(clip, opts.clips) + shift;
+      const next = path.join(dir, `stitched-${step.index}.wav`);
+      await spliceWavAt(ffmpeg, current, insertPath, insertAt, next);
+      current = next;
+      shift += Math.max(0, actualDuration);
+    }
+
+    const bytes = await readFile(current);
+    const durationSeconds = await probeAudioDurationSeconds(bytes, "recording-stitched.wav");
+    return {
+      bytes,
+      filename: "recording-stitched.wav",
+      mimeType: "audio/wav",
+      durationSeconds,
+    };
+  } catch (err) {
+    console.warn("[notes] video audio stitch failed:", err);
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}

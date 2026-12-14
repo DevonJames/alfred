@@ -7,6 +7,8 @@ import type {
   MemoryTurnCommit,
   NormalizedMemoryItem,
 } from "@alfred/contracts";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { ArtifactStore } from "./artifact-store.js";
 import { resolveDref, type DrefLookup } from "./dref.js";
 import type { TaggedHash } from "./hashing.js";
@@ -14,10 +16,13 @@ import { parseMemoryRef } from "./ids.js";
 import { verifyStore, type IntegrityReport } from "./integrity.js";
 import { GraphIndex } from "./indexes/graph-index.js";
 import { SqliteMemoryIndex, type ReminderRow } from "./indexes/sqlite-index.js";
+import { FileVectorIndex } from "./indexes/file-vector-index.js";
 import { NoopVectorIndex, type VectorIndex } from "./indexes/vector-index.js";
 import { PackageStore } from "./package-store.js";
 import { defaultOipMemoryRoot } from "./paths.js";
 import { retrieveMemories, toNormalized } from "./retrieval.js";
+import { embedQuery } from "../embeddings/embed.js";
+import { ambientProjectMembership, normalizeMemoryScope } from "../projects.js";
 import type { MemoryRevision } from "./schemas.js";
 
 export interface DueReminder {
@@ -40,6 +45,7 @@ export class OipLocalMemoryProvider implements MemoryProvider {
   readonly artifacts: ArtifactStore;
   readonly sqlite: SqliteMemoryIndex;
   readonly vectors: VectorIndex;
+  readonly fileVectors: FileVectorIndex;
 
   private ready = false;
   /** Serializes rebuild / retrieve / commit against node:sqlite DatabaseSync. */
@@ -73,6 +79,7 @@ export class OipLocalMemoryProvider implements MemoryProvider {
     this.artifacts = new ArtifactStore(rootDir);
     this.sqlite = new SqliteMemoryIndex(rootDir);
     this.vectors = vectors ?? new NoopVectorIndex();
+    this.fileVectors = new FileVectorIndex(rootDir);
   }
 
   get path(): string {
@@ -100,11 +107,17 @@ export class OipLocalMemoryProvider implements MemoryProvider {
       })();
     }
 
+    const queuedAt = Date.now();
     const run = this.opChain.then(async () => {
+      const waited = Date.now() - queuedAt;
+      if (waited > 500) console.warn(`[oip] exclusive queue waited ${waited}ms`);
       this.opDepth = 1;
+      const started = Date.now();
       try {
         return await fn();
       } finally {
+        const took = Date.now() - started;
+        if (took > 500) console.warn(`[oip] exclusive op took ${took}ms`);
         this.opDepth = 0;
       }
     });
@@ -120,6 +133,7 @@ export class OipLocalMemoryProvider implements MemoryProvider {
     await this.packages.ensureRoot();
     // Open sqlite (create empty schema); rebuild if no records but packages exist
     this.sqlite.open();
+    await this.backfillMembershipOnce();
     const ids = await this.packages.listLogicalIds();
     if (ids.length) {
       const sample = this.sqlite.listByType("Entity", 1);
@@ -129,6 +143,23 @@ export class OipLocalMemoryProvider implements MemoryProvider {
       }
     }
     this.ready = true;
+  }
+
+  private async backfillMembershipOnce(): Promise<void> {
+    const marker = path.join(this.rootDir, "indexes", "membership-v1");
+    try {
+      await access(marker);
+      return;
+    } catch {
+      /* first run after project membership shipped */
+    }
+    const ids = await this.packages.listLogicalIds();
+    for (const logicalId of ids) {
+      const rev = await this.packages.readCurrent(logicalId);
+      if (rev) this.sqlite.applyMembership(rev);
+    }
+    await mkdir(path.dirname(marker), { recursive: true });
+    await writeFile(marker, `${new Date().toISOString()}\n`, "utf8");
   }
 
   private async ensureReady(): Promise<void> {
@@ -199,6 +230,14 @@ export class OipLocalMemoryProvider implements MemoryProvider {
     await this.runExclusive(() => this.rebuildIndexesUnlocked());
   }
 
+  /** Serialize sqlite/package work so graph reads cannot race a writer. */
+  async withExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.runExclusive(async () => {
+      await this.ensureReadyUnlocked();
+      return fn();
+    });
+  }
+
   async createRecord(
     type: MemoryRevision["type"],
     body: Parameters<PackageStore["createPackage"]>[0]["body"],
@@ -207,7 +246,11 @@ export class OipLocalMemoryProvider implements MemoryProvider {
   ): Promise<MemoryRevision> {
     return this.runExclusive(async () => {
       await this.ensureReadyUnlocked();
-      const record = await this.packages.createPackage({ type, body, logicalId });
+      const record = await this.packages.createPackage({
+        type,
+        body: withAmbientProjects(body),
+        logicalId,
+      });
       if (opts?.reindex !== false) this.indexRevisionUnlocked(record);
       return record;
     });
@@ -220,26 +263,43 @@ export class OipLocalMemoryProvider implements MemoryProvider {
   ): Promise<MemoryRevision> {
     return this.runExclusive(async () => {
       await this.ensureReadyUnlocked();
-      const record = await this.packages.appendRevision(didOrLogicalId, patch);
+      const record = await this.packages.appendRevision(didOrLogicalId, withAmbientProjects(patch));
       if (opts?.reindex !== false) this.indexRevisionUnlocked(record);
       return record;
     });
   }
 
   async retrieve(query: MemoryQuery): Promise<MemoryRetrievalResult> {
+    const vectorPromise = this.vectorHitsFor(query);
     return this.runExclusive(async () => {
       await this.ensureReadyUnlocked();
-      const items = await retrieveMemories(query, {
-        packages: this.packages,
-        sqlite: this.sqlite,
-        providerId: this.manifest.id,
-      });
+      const items = await retrieveMemories(
+        { ...query, memoryScope: normalizeMemoryScope(query.memoryScope) },
+        {
+          packages: this.packages,
+          sqlite: this.sqlite,
+          providerId: this.manifest.id,
+          vectorPromise,
+        },
+      );
       return {
         items,
         providerId: this.manifest.id,
         retrievedAt: new Date().toISOString(),
       };
     });
+  }
+
+  /** Embed the question outside the sqlite critical section's first await when the caller starts this first. */
+  private async vectorHitsFor(query: MemoryQuery): Promise<Array<{ recordId: string }>> {
+    const embedded = await embedQuery(this.rootDir, query.text);
+    if (!embedded) return [];
+    const scope = normalizeMemoryScope(query.memoryScope);
+    const hits = await this.fileVectors.search(embedded.embedding, Math.max(16, (query.limit ?? 8) * 4), {
+      provider: embedded.provider,
+      scope,
+    });
+    return hits;
   }
 
   async commitTurn(commit: MemoryTurnCommit): Promise<void> {
@@ -252,6 +312,7 @@ export class OipLocalMemoryProvider implements MemoryProvider {
 
       // Do not store assistant replies as graph memories — they polluted the graph as
       // "assistant turn" nodes. User turns stay as episodic Observations for provenance.
+      const chatScope = normalizeMemoryScope(commit.metadata?.memoryScope);
       const observation = await this.packages.createPackage({
         type: "Observation",
         now,
@@ -268,6 +329,9 @@ export class OipLocalMemoryProvider implements MemoryProvider {
             visibility: "private",
             confidence: 1,
             assertionType: "explicit",
+            ...(chatScope?.projectId
+              ? { scope: "project", projectIds: [chatScope.projectId] }
+              : {}),
           },
           provenance: {
             sourceType: "conversation_turn",
@@ -492,6 +556,14 @@ export class OipLocalMemoryProvider implements MemoryProvider {
 
 export function createOipLocalProvider(profileId = "profile.default"): OipLocalMemoryProvider {
   return OipLocalMemoryProvider.forProfile(profileId);
+}
+
+function withAmbientProjects<T>(body: T): T {
+  const ambient = ambientProjectMembership();
+  if (!ambient || !body || typeof body !== "object") return body;
+  const record = body as T & { alfred?: { projectIds?: unknown } };
+  if (Array.isArray(record.alfred?.projectIds)) return body;
+  return { ...record, alfred: { ...(record.alfred ?? {}), ...ambient } } as T;
 }
 
 export type { TaggedHash };

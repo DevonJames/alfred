@@ -216,6 +216,8 @@ export interface DesktopSettings {
   privacyMode: "local_only" | "private_hybrid" | "user_managed";
   activeMemoryProvider: string;
   voiceMode: "cascaded" | "unified";
+  modelMode?: "cloud" | "local";
+  localOnly?: boolean;
   profileId: string;
   desktopName: string;
   device: { id: string; name: string; scopes: string[] };
@@ -405,8 +407,17 @@ export interface BriefingPrefs {
   includeMetals: boolean;
   metalSymbol: "gold" | "silver";
   includeIngestedNotes: boolean;
+  includeFitness?: boolean;
+  includeFinance?: boolean;
   newsSources: string[];
   agendaCalendarIds: string[];
+}
+
+export interface BriefingIntegrationSource {
+  id: "fitness" | "finance";
+  label: string;
+  provides: string[];
+  connected: boolean;
 }
 
 export interface BriefingPrefsCatalog {
@@ -415,6 +426,7 @@ export interface BriefingPrefsCatalog {
   metals: Array<{ id: string; label: string }>;
   newsSources: string[];
   calendars: Array<{ id: string; label: string }>;
+  integrations?: BriefingIntegrationSource[];
   launchesModes: Array<{ id: string; label: string }>;
 }
 
@@ -450,6 +462,7 @@ export interface GraphNode {
   searchText: string;
   degree: number;
   updatedAt: string | null;
+  addedAt?: string | null;
 }
 
 export interface GraphLink {
@@ -515,6 +528,21 @@ export interface AudioNotePhoto {
   analysisStatus: "pending" | "completed" | "failed";
   analysis?: AudioNotePhotoAnalysis;
   analysisError?: string;
+  sourceVideoId?: string;
+}
+
+export interface AudioNoteVideo {
+  id: string;
+  artifactId: string;
+  fileEntityId: string | null;
+  filename: string;
+  mimeType: string;
+  offsetSeconds: number;
+  durationSeconds: number;
+  audioFileOffsetSeconds: number;
+  capturedAt: string;
+  url: string;
+  posterPhotoId?: string;
 }
 
 export interface AudioNote {
@@ -527,6 +555,7 @@ export interface AudioNote {
   nextSteps: AudioNoteActionItem[];
   openQuestions: string[];
   attendees: { name: string }[];
+  location?: string | null;
   transcript: string;
   audioUrl: string;
   artifactId: string | null;
@@ -537,7 +566,12 @@ export interface AudioNote {
   updatedAt: string;
   jobId?: string;
   job?: AudioNoteJob | null;
+  expandedSummary?: string | null;
+  expandedTakeaways?: string[];
   photos?: AudioNotePhoto[];
+  videos?: AudioNoteVideo[];
+  expectedVideos?: number;
+  videoAudioStitched?: boolean;
 }
 
 export interface AudioNoteJob {
@@ -586,4 +620,19 @@ export interface MemoryGraphNodeDetail {
     [key: string]: unknown;
   } | null;
   neighbors: MemoryGraphNeighbor[];
+  file?: {
+    artifactId: string;
+    mimeType: string;
+    filename: string;
+    url: string;
+    kind: "image" | "pdf" | "text" | "audio" | "video";
+  } | null;
+  image?: {
+    artifactId: string;
+    mimeType: string;
+    filename: string;
+    url: string;
+    kind: "image" | "pdf" | "text" | "audio" | "video";
+  } | null;
+  notePhotos?: AudioNotePhoto[];
 }

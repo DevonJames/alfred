@@ -9,6 +9,8 @@ export interface XSource {
   archiveNote: string;
   /** DigitalDocument DID for the note's rolling synthesis brief. */
   briefDid?: string;
+  /** Project ids for captures from this note, including "all". */
+  projectIds?: string[];
 }
 
 export interface XSourcesFile {

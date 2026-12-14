@@ -3,6 +3,7 @@ export * from "./secrets.js";
 export * from "./cancellation.js";
 export * from "./audio.js";
 export * from "./providers.js";
+export * from "./chat-models.js";
 export * from "./conversation.js";
 export * from "./events.js";
 export * from "./memory.js";

@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>__TITLE__ — @__HANDLE__</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg0: #0e1210;
+        --panel: rgba(28, 36, 30, 0.92);
+        --ink: #e7eee6;
+        --muted: #93a094;
+        --line: #334038;
+        --brass: #c4a35a;
+        --sage: #6b9e78;
+        --coral: #d4785a;
+        --steel: #7eb8c9;
+        --stone: #9a9588;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: var(--bg0);
+        color: var(--ink);
+        font-family: "DM Sans", system-ui, sans-serif;
+      }
+      html:has(body.view-notes),
+      body.view-notes {
+        height: auto;
+        min-height: 100%;
+        overflow-x: hidden;
+        overflow-y: auto;
+      }
+      body.view-notes #stage,
+      body.view-notes .hint,
+      body.view-notes .filters,
+      body.view-notes .detail {
+        display: none;
+      }
+      body.view-notes header.top {
+        position: sticky;
+        top: 0;
+        z-index: 5;
+        display: block;
+        max-width: 42rem;
+        margin: 0 auto;
+        padding: 1.5rem 1.25rem 0.75rem;
+        background: linear-gradient(180deg, var(--bg0) 70%, transparent);
+      }
+      body.view-notes header.top .panel {
+        max-width: none;
+        border: 0;
+        background: transparent;
+        padding: 0;
+      }
+      body.view-notes.reading-note #notes-list {
+        display: none;
+      }
+      body.view-notes.reading-note #notes-article {
+        display: block;
+      }
+      #stage {
+        position: fixed;
+        inset: 0;
+        background: radial-gradient(ellipse 65% 45% at 50% 35%, #140e08 0%, #030201 68%);
+      }
+      #graph-3d {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      #graph-3d canvas {
+        display: block;
+        outline: none;
+      }
+      #graph-3d .scene-tooltip,
+      .scene-tooltip {
+        top: 0;
+        max-width: 260px;
+        padding: 0.5rem 0.7rem;
+        border-radius: 10px;
+        border: 1px solid rgba(232, 200, 120, 0.35);
+        background: rgba(0, 0, 0, 0.92);
+        color: #f3eee4;
+        font-family: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.4;
+        letter-spacing: 0.01em;
+        white-space: pre-wrap;
+        pointer-events: none;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+      }
+      .scene-tooltip .tip-type {
+        display: block;
+        margin-top: 0.2rem;
+        color: rgba(232, 200, 120, 0.85);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+      }
+      header.top {
+        position: fixed;
+        z-index: 5;
+        top: 1rem;
+        left: 1rem;
+        right: 1rem;
+        display: flex;
+        justify-content: space-between;
+        gap: 1rem;
+        pointer-events: none;
+      }
+      header.top > * {
+        pointer-events: auto;
+      }
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        backdrop-filter: blur(12px);
+        padding: 0.9rem 1rem 1rem;
+        max-width: 22rem;
+      }
+      h1 {
+        font-family: Fraunces, Georgia, serif;
+        font-weight: 500;
+        font-size: 1.35rem;
+        margin: 0 0 0.25rem;
+      }
+      h1 span {
+        color: var(--brass);
+      }
+      .lead,
+      .meta {
+        color: var(--muted);
+        font-size: 0.85rem;
+        line-height: 1.4;
+        margin: 0;
+      }
+      .lead {
+        margin: 0 0 0.65rem;
+      }
+      .filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+        margin-top: 0.75rem;
+      }
+      .filters button {
+        padding: 0.28rem 0.55rem;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 0.75rem;
+        cursor: pointer;
+      }
+      .filters button.on {
+        color: #1a1410;
+        border-color: transparent;
+        background: var(--brass);
+      }
+      .filters button[data-type="Entity"].on {
+        background: #d4a017;
+      }
+      .filters button[data-type="Organization"].on {
+        background: #3d7ab8;
+        color: #f3eee4;
+      }
+      .filters button[data-type="Episode"].on {
+        background: #3d8f5a;
+        color: #f3eee4;
+      }
+      .filters button[data-type="Assertion"].on {
+        background: #c45a3a;
+        color: #f3eee4;
+      }
+      .filters button[data-type="Observation"].on {
+        background: #3a9bb0;
+        color: #f3eee4;
+      }
+      .filters button[data-type="Artifact"].on {
+        background: #8a7e6a;
+        color: #f3eee4;
+      }
+      .views button.on {
+        border-color: var(--brass);
+        color: var(--ink);
+      }
+      .views {
+        display: flex;
+        gap: 0.35rem;
+        margin-top: 0.75rem;
+      }
+      .views button {
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 0.78rem;
+        padding: 0.28rem 0.6rem;
+        cursor: pointer;
+      }
+      #notes-view {
+        display: none;
+        max-width: 42rem;
+        margin: 0 auto;
+        padding: 1rem 1.25rem 4rem;
+      }
+      body.view-notes #notes-view {
+        display: block;
+      }
+      #notes-article {
+        display: none;
+        padding-bottom: 2rem;
+      }
+      #notes-article .back {
+        border: 0;
+        background: transparent;
+        color: var(--brass);
+        font: inherit;
+        font-size: 0.85rem;
+        padding: 0;
+        cursor: pointer;
+        margin: 0 0 0.85rem;
+      }
+      #notes-article h2 {
+        font-family: Fraunces, Georgia, serif;
+        font-weight: 500;
+        font-size: 1.55rem;
+        margin: 0 0 0.35rem;
+      }
+      .brief-row {
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        margin: 0.75rem 0 0.15rem;
+      }
+      .brief-me {
+        border: 1px solid var(--brass);
+        background: transparent;
+        color: var(--ink);
+        font: inherit;
+        font-size: 0.85rem;
+        padding: 0.4rem 0.7rem;
+        cursor: pointer;
+      }
+      .brief-me:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .brief-status {
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+      .brief-status.err {
+        color: var(--coral);
+      }
+      #notes-article .brief-row {
+        margin: 0.9rem 0 0.25rem;
+      }
+      #notes-article audio,
+      #notes-list audio {
+        width: 100%;
+        margin-top: 0.55rem;
+      }
+      .stills {
+        display: grid;
+        gap: 0.75rem;
+        margin: 0.55rem 0 0;
+        padding: 0;
+        list-style: none;
+      }
+      .stills img {
+        display: block;
+        width: 100%;
+        max-height: 22rem;
+        object-fit: contain;
+        background: #0a1210;
+        border: 1px solid var(--line);
+      }
+      .stills.thumbs {
+        grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr));
+        gap: 0.4rem;
+        margin: 0.7rem 0 0;
+      }
+      .stills.thumbs img {
+        height: 5.5rem;
+        max-height: none;
+        object-fit: cover;
+      }
+      #notes-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      #notes-list li {
+        border-top: 1px solid var(--line);
+      }
+      #notes-list li:first-child {
+        border-top: 0;
+      }
+      .note-card {
+        padding: 1.05rem 0.15rem;
+      }
+      .note-card .note-open {
+        display: block;
+        width: 100%;
+        text-align: left;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        padding: 0;
+        cursor: pointer;
+      }
+      .note-card .note-open:hover h2 {
+        color: var(--brass);
+      }
+      .note-card h2 {
+        font-family: Fraunces, Georgia, serif;
+        font-weight: 500;
+        font-size: 1.15rem;
+        margin: 0 0 0.3rem;
+      }
+      .note-card .sum {
+        margin: 0.45rem 0 0;
+        color: var(--ink);
+        font-size: 0.92rem;
+        line-height: 1.45;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .detail ul.stack,
+      #notes-article ul.stack {
+        margin: 0.4rem 0 0;
+        padding-left: 1.1rem;
+      }
+      .detail ul.stack li,
+      #notes-article ul.stack li {
+        margin: 0.25rem 0;
+        font-size: 0.92rem;
+        line-height: 1.4;
+      }
+      .detail h3.section,
+      #notes-article h3.section {
+        margin: 1.15rem 0 0;
+        font-size: 0.72rem;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--muted);
+        font-weight: 600;
+      }
+      #notes-article .body {
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-size: 0.95rem;
+        line-height: 1.5;
+        margin: 0.75rem 0 0;
+      }
+      .detail {
+        position: fixed;
+        top: 1rem;
+        right: 1rem;
+        width: min(24rem, calc(100vw - 2rem));
+        max-height: calc(100vh - 2rem);
+        overflow: auto;
+        z-index: 6;
+        transform: translateX(110%);
+        transition: transform 180ms ease;
+      }
+      .detail.open {
+        transform: translateX(0);
+      }
+      .detail h2 {
+        font-family: Fraunces, Georgia, serif;
+        font-weight: 500;
+        font-size: 1.2rem;
+        margin: 0.35rem 0 0.4rem;
+      }
+      .detail .body {
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-size: 0.92rem;
+        line-height: 1.45;
+        margin: 0.75rem 0 0;
+      }
+      .detail-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+        margin: 0.75rem 0 0.15rem;
+      }
+      .detail-actions button {
+        border: 1px solid var(--brass);
+        background: transparent;
+        color: var(--ink);
+        font: inherit;
+        font-size: 0.85rem;
+        padding: 0.4rem 0.7rem;
+        cursor: pointer;
+      }
+      .neighbors {
+        list-style: none;
+        margin: 0.75rem 0 0;
+        padding: 0;
+      }
+      .neighbors li {
+        display: flex;
+        gap: 0.45rem;
+        padding: 0.35rem 0;
+        border-top: 1px solid var(--line);
+        cursor: pointer;
+        font-size: 0.82rem;
+      }
+      .neighbors .pred {
+        color: var(--muted);
+      }
+      .close-x {
+        position: absolute;
+        top: 0.45rem;
+        right: 0.55rem;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 1.4rem;
+        cursor: pointer;
+      }
+      .hint {
+        position: fixed;
+        bottom: 1rem;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 4;
+        color: var(--muted);
+        font-size: 0.78rem;
+        background: rgba(14, 18, 16, 0.75);
+        border: 1px solid var(--line);
+        padding: 0.35rem 0.75rem;
+      }
+    </style>
+  </head>
+  <body class="view-notes">
+    <div id="stage"><div id="graph-3d"></div></div>
+    <header class="top">
+      <div class="panel">
+        <h1>__TITLE__</h1>
+        <p class="lead" id="description"></p>
+        <p class="meta"><a href="/public/@__HANDLE__" style="color: var(--brass)">@__HANDLE__</a> · public collection</p>
+        <div class="views" id="views">
+          <button type="button" data-view="notes" class="on">Notes</button>
+          <button type="button" data-view="graph">Graph</button>
+        </div>
+        <div class="filters" id="filters">
+          <button type="button" class="on" data-type="Entity">Entity</button>
+          <button type="button" class="on" data-type="Organization">Organization</button>
+          <button type="button" class="on" data-type="Episode">Episode</button>
+          <button type="button" class="on" data-type="Assertion">Assertion</button>
+          <button type="button" class="on" data-type="Observation">Observation</button>
+          <button type="button" class="on" data-type="Artifact">Artifact</button>
+        </div>
+        <p class="meta" id="stats" style="margin-top: 0.75rem">Loading…</p>
+      </div>
+    </header>
+    <main id="notes-view">
+      <ol id="notes-list"></ol>
+      <article id="notes-article"></article>
+    </main>
+    <aside class="panel detail" id="detail">
+      <button type="button" class="close-x" id="detail-close" aria-label="Close">×</button>
+      <div id="detail-body"></div>
+    </aside>
+    <div class="hint">A published slice of this Alfred graph · drag to orbit · ⌘/⌥-drag to pan · scroll to zoom · click a memory</div>
+    <script>
+      window.ALFRED_PUBLIC_COLLECTION = { handle: "__HANDLE__", slug: "__SLUG__" };
+      window.ALFRED_GRAPH_EMBED = { public: true };
+    </script>
+    <script>
+      (function () {
+        const meta = window.ALFRED_PUBLIC_COLLECTION || {};
+        const base = `/public/@${meta.handle}/${meta.slug}`;
+        const files = [
+          "three.min.js",
+          "CopyShader.js",
+          "EffectComposer.js",
+          "ShaderPass.js",
+          "RenderPass.js",
+          "LuminosityHighPassShader.js",
+          "UnrealBloomPass.js",
+          "3d-force-graph.min.js",
+        ];
+        function load(src) {
+          return new Promise((resolve, reject) => {
+            const el = document.createElement("script");
+            el.src = src;
+            el.onload = resolve;
+            el.onerror = () => reject(new Error(src));
+            document.body.appendChild(el);
+          });
+        }
+        (async () => {
+          let vendor = `${base}/vendor`;
+          try {
+            await load(`${vendor}/${files[0]}`);
+          } catch {
+            vendor = "/memory/graph-beta/vendor";
+            await load(`${vendor}/${files[0]}`);
+          }
+          for (const file of files.slice(1)) await load(`${vendor}/${file}`);
+          const graphSrc =
+            vendor.indexOf("/memory/") === 0
+              ? `/memory/graph-beta/app.js?v=${Date.now()}`
+              : `${base}/graph-beta.js?v=${Date.now()}`;
+          await load(`/memory/graph-beta/sphere-layout.js?v=${Date.now()}`);
+          await load(graphSrc);
+          await load(`${base}/app.js?v=${Date.now()}`);
+        })().catch((err) => {
+          const stats = document.getElementById("stats");
+          if (stats) stats.textContent = err.message || String(err);
+        });
+      })();
+    </script>
+  </body>
+</html>

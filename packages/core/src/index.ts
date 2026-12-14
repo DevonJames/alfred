@@ -1,8 +1,11 @@
 export * from "./clock.js";
+export * from "./inference-policy.js";
+export * from "./llm-provider-prefs.js";
 export * from "./event-ledger.js";
 export * from "./failover.js";
 export * from "./interruption.js";
 export * from "./media-port.js";
+export * from "./meeting-context.js";
 export * from "./observability.js";
 export * from "./pipeline.js";
 export * from "./ports.js";
@@ -47,6 +50,7 @@ export {
   resolveNewsFollowUp,
   type NewsIntent,
 } from "./news-intent.js";
+export * from "./nvc-practice.js";
 export {
   looksLikeMarketsTask,
   parseMarketsIntent,
@@ -62,3 +66,11 @@ export {
   parseSituationalIntent,
   type SituationalIntent,
 } from "./situational-intent.js";
+export {
+  MAX_LOOKUP_UTTERANCE_CHARS,
+  isChatUtterance,
+  looksLikeWritingRequest,
+  routeUtterance,
+  tooLongForLookup,
+  type UtteranceRoute,
+} from "./lookup-gate.js";

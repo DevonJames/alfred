@@ -3,8 +3,8 @@ import { loadBriefingConfig, type BriefingConfig } from "./config.js";
 import { getBriefingDayKey } from "./day.js";
 import { generateBriefing, type GenerateBriefingOptions } from "./generate.js";
 import type { BriefingAgendaSlice } from "./agenda.js";
+import { loadCurrentFinanceDayPlan } from "./finance-store.js";
 import { loadCurrentFitnessDayPlan } from "./fitness-store.js";
-import { loadUntakenMorningMedicine } from "./medicine-store.js";
 import type { TaskReminder } from "./reminders.js";
 import type { GreetingLlm } from "./greeting.js";
 import { detectBriefingIntent, type BriefingIntentKind } from "./intent.js";
@@ -203,10 +203,7 @@ export class BriefingController {
       taskReminders: this.taskReminders,
       agendaEvents: this.agendaEvents,
       fitnessPlan: (at) => loadCurrentFitnessDayPlan(at, config.timezone, config.dayStart),
-      medicineItems: (at) =>
-        loadUntakenMorningMedicine(at, config.timezone, config.dayStart, {
-          profileId: config.profileId,
-        }),
+      financePlan: (at) => loadCurrentFinanceDayPlan(at, config.timezone, config.dayStart),
     });
   }
 

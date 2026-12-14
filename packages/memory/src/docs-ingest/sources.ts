@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultDocsSourcesPath } from "./paths.js";
 import type { DocsSource, DocsSourcesFile } from "./types.js";
@@ -35,7 +35,9 @@ export async function saveDocsSources(
 ): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   const body: DocsSourcesFile = { sources };
-  await writeFile(filePath, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+  await rename(tmp, filePath);
 }
 
 export function makeDocsSource(dir: string, label?: string): DocsSource {
@@ -69,6 +71,23 @@ export async function addDocsSource(
   return next;
 }
 
+export async function renameDocsSource(
+  profileId: string,
+  pathOrId: string,
+  label: string,
+): Promise<{ source: DocsSource; previousLabel: string } | undefined> {
+  const name = label.trim();
+  if (!name) throw new Error("Label is required");
+  const sources = await loadDocsSources(profileId);
+  const found = findDocsSource(sources, pathOrId);
+  if (!found) return undefined;
+  const previousLabel = found.label;
+  if (previousLabel === name) return { source: found, previousLabel };
+  found.label = name;
+  await saveDocsSources(profileId, sources);
+  return { source: found, previousLabel };
+}
+
 export async function removeDocsSource(
   profileId: string,
   pathOrLabel: string,
@@ -78,6 +97,19 @@ export async function removeDocsSource(
   if (!found) return undefined;
   const next = sources.filter((s) => s.id !== found.id);
   await saveDocsSources(profileId, next);
+  return found;
+}
+
+export async function setDocsSourceProjects(
+  profileId: string,
+  pathOrId: string,
+  projectIds: string[],
+): Promise<DocsSource | undefined> {
+  const sources = await loadDocsSources(profileId);
+  const found = findDocsSource(sources, pathOrId);
+  if (!found) return undefined;
+  found.projectIds = [...new Set(projectIds.map((id) => id.trim()).filter(Boolean))];
+  await saveDocsSources(profileId, sources);
   return found;
 }
 

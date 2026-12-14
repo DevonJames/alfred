@@ -2,6 +2,7 @@ import { hashBytes } from "../oip-local/hashing.js";
 import type { OipLocalMemoryProvider } from "../oip-local/provider.js";
 import { SCHEMA_ORG, schemaOrgPerson } from "../oip-local/schema-org.js";
 import type { MemoryRevision } from "../oip-local/schemas.js";
+import { ambientProjectMembership, normalizeProjectIds, runWithProjectIds } from "../projects.js";
 import type { XCapture, XSource } from "./types.js";
 import { isoDuration } from "./youtube-capture.js";
 
@@ -94,7 +95,7 @@ async function findPostingByUrl(
   const rows = provider.sqlite.findBySearchSubstring(canonicalUrl);
   for (const row of rows) {
     const rev = await provider.packages.readCurrent(row.logical_id);
-    if (!rev) continue;
+    if (!rev || rev.type !== "Observation") continue;
     const url = String(rev.schema?.url ?? rev.provenance?.source ?? "").toLowerCase();
     if (url === needle || url.includes(needle)) return rev;
   }
@@ -104,10 +105,14 @@ async function findPostingByUrl(
 export async function writeXCaptureToOip(opts: {
   provider: OipLocalMemoryProvider;
   capture: XCapture;
-  sources: Pick<XSource, "note" | "folder">[];
+  sources: Array<Pick<XSource, "note" | "folder"> & { projectIds?: string[] }>;
   learnedAt?: string;
   extraFacts?: Array<{ summary: string; predicate?: string }>;
 }): Promise<XOipWriteResult> {
+  const projectIds = normalizeProjectIds(opts.sources.flatMap((source) => source.projectIds ?? []));
+  if (projectIds.length && !ambientProjectMembership()) {
+    return runWithProjectIds(projectIds, () => writeXCaptureToOip({ ...opts, sources: opts.sources.map((source) => ({ ...source, projectIds: undefined })) }));
+  }
   const { provider, capture } = opts;
   const learnedAt = opts.learnedAt ?? new Date().toISOString();
   const noteNames = [...new Set(opts.sources.map((s) => s.note).filter(Boolean))];
@@ -142,7 +147,7 @@ export async function writeXCaptureToOip(opts: {
     mimeType: "application/json",
     originalFilename: `x-capture-${contentHash.slice(-12)}.json`,
     name: capture.headline || capture.canonicalUrl,
-    reindex: false,
+    reindex: true,
   });
   artifactIds.push(jsonArt.id);
 
@@ -151,7 +156,7 @@ export async function writeXCaptureToOip(opts: {
       mimeType: shot.mimeType,
       originalFilename: shot.name,
       name: shot.name,
-      reindex: false,
+      reindex: true,
     });
     artifactIds.push(a.id);
   }
@@ -160,7 +165,7 @@ export async function writeXCaptureToOip(opts: {
       mimeType: img.mimeType,
       originalFilename: img.name,
       name: img.name,
-      reindex: false,
+      reindex: true,
     });
     artifactIds.push(a.id);
   }
@@ -180,7 +185,7 @@ export async function writeXCaptureToOip(opts: {
         schema: schemaOrgPerson(capture.author || String(author.name ?? ""), merged),
         provenance: { ...author.provenance, ...provenance },
       },
-      { reindex: false },
+      { reindex: true },
     );
   } else {
     author = await provider.createRecord(
@@ -195,7 +200,7 @@ export async function writeXCaptureToOip(opts: {
         drefs: artifactIds[0] ? { sourceArtifact: artifactIds[0] } : {},
       },
       undefined,
-      { reindex: false },
+      { reindex: true },
     );
   }
 
@@ -260,9 +265,9 @@ export async function writeXCaptureToOip(opts: {
   let posting = await findPostingByUrl(provider, capture.canonicalUrl);
   let created = false;
   if (posting) {
-    posting = await provider.updateRecord(posting.id, postingBody, { reindex: false });
+    posting = await provider.updateRecord(posting.id, postingBody, { reindex: true });
   } else {
-    posting = await provider.createRecord("Observation", postingBody, undefined, { reindex: false });
+    posting = await provider.createRecord("Observation", postingBody, undefined, { reindex: true });
     created = true;
   }
 
@@ -284,7 +289,7 @@ export async function writeXCaptureToOip(opts: {
       provenance,
     },
     undefined,
-    { reindex: false },
+    { reindex: true },
   );
 
   for (const fact of opts.extraFacts ?? []) {
@@ -304,10 +309,9 @@ export async function writeXCaptureToOip(opts: {
         provenance,
       },
       undefined,
-      { reindex: false },
+      { reindex: true },
     );
   }
 
-  await provider.rebuildIndexes();
   return { memoryDid: posting.id, authorDid: author.id, contentHash, created };
 }

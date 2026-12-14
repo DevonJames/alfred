@@ -31,11 +31,14 @@
           radial-gradient(1200px 600px at 20% -10%, #163049 0%, transparent 55%),
           radial-gradient(900px 500px at 100% 20%, #1a2a22 0%, transparent 50%), var(--bg);
         color: var(--fg);
-        padding: 2rem 1.25rem 3rem;
+        padding: 1.5rem 1.25rem 3rem;
       }
       main {
-        width: min(40rem, 100%);
+        width: min(96rem, 100%);
         margin: 0 auto;
+      }
+      .page-head {
+        margin: 0 0 1.25rem;
       }
       .brand {
         font-family: Syne, sans-serif;
@@ -50,13 +53,39 @@
         font-size: 0.72rem;
         letter-spacing: 0.14em;
         text-transform: uppercase;
-        margin: 0 0 1.75rem;
+        margin: 0;
+      }
+      .prefs-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 0.85rem;
+        align-items: stretch;
+      }
+      @media (min-width: 720px) {
+        .prefs-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      @media (min-width: 1100px) {
+        .prefs-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
       }
       section {
         border: 1px solid var(--line);
         background: rgba(12, 18, 26, 0.55);
         padding: 1.1rem 1.15rem 1.2rem;
-        margin-bottom: 1rem;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      section.wide {
+        grid-column: 1 / -1;
+      }
+      @media (min-width: 720px) {
+        section.span-2 {
+          grid-column: span 2;
+        }
       }
       h2 {
         margin: 0 0 0.85rem;
@@ -132,9 +161,9 @@
       }
       select,
       input[type="text"],
+      input[type="time"],
       textarea {
         width: 100%;
-        max-width: 18rem;
         border: 1px solid var(--line);
         background: rgba(8, 12, 18, 0.75);
         color: var(--fg);
@@ -143,7 +172,6 @@
         padding: 0.55rem 0.65rem;
       }
       textarea {
-        max-width: none;
         min-height: 4.5rem;
         resize: vertical;
         line-height: 1.4;
@@ -158,6 +186,11 @@
         align-items: center;
         gap: 0.75rem;
         margin-top: 1.25rem;
+        grid-column: 1 / -1;
+        position: sticky;
+        bottom: 0;
+        padding: 0.85rem 0 0.15rem;
+        background: linear-gradient(180deg, transparent, var(--bg) 28%);
       }
       button.save {
         appearance: none;
@@ -217,131 +250,160 @@
   </head>
   <body>
     <main>
-      <h1 class="brand">Daily Brief</h1>
-      <p class="sub">Preferences</p>
+      <header class="page-head">
+        <h1 class="brand">Daily Brief</h1>
+        <p class="sub">Preferences</p>
+      </header>
 
-      <!-- Built-in rocket launches are parked. Restore this section to turn them back on.
-      <section>
-        <h2>Rocket launches</h2>
-        <p class="hint">
-          On = always include. Off = never. By request = only when you ask (e.g. “brief me with
-          launches”).
-        </p>
-        <div class="label">Mode</div>
-        <div class="seg" id="launches-mode" role="group" aria-label="Launches mode"></div>
-        <div class="label" style="margin-top: 1rem">Sites</div>
-        <div class="check-grid" id="launch-sites"></div>
-      </section>
-      -->
+      <div class="prefs-grid">
+        <!-- Built-in rocket launches are parked. Restore this section to turn them back on.
+        <section class="span-2">
+          <h2>Rocket launches</h2>
+          <p class="hint">
+            On = always include. Off = never. By request = only when you ask (e.g. “brief me with
+            launches”).
+          </p>
+          <div class="label">Mode</div>
+          <div class="seg" id="launches-mode" role="group" aria-label="Launches mode"></div>
+          <div class="label" style="margin-top: 1rem">Sites</div>
+          <div class="check-grid" id="launch-sites"></div>
+        </section>
+        -->
 
-      <section>
-        <h2>Added modules</h2>
-        <p class="hint">
-          Describe a section to add. Alfred designs it and saves it here, then reads it into the
-          next brief.
-        </p>
-        <textarea
-          id="module-request"
-          rows="3"
-          placeholder="Add upcoming rocket launches from Vandenberg"
-        ></textarea>
-        <div class="row" style="margin-top: 0.6rem">
-          <button type="button" class="save" id="add-module">Add module</button>
+        <section class="wide">
+          <h2>Added modules</h2>
+          <p class="hint">
+            Describe a section to add. Alfred designs it and saves it here, then reads it into the
+            next brief.
+          </p>
+          <textarea
+            id="module-request"
+            rows="3"
+            placeholder="Add upcoming rocket launches from Vandenberg"
+          ></textarea>
+          <div class="row" style="margin-top: 0.6rem">
+            <button type="button" class="save" id="add-module">Add module</button>
+          </div>
+          <div id="modules"></div>
+        </section>
+
+        <section>
+          <h2>Crypto</h2>
+          <div class="row">
+            <label class="opt">
+              <input type="checkbox" id="include-crypto" />
+              Include crypto in briefing
+            </label>
+          </div>
+          <div class="label">Asset</div>
+          <select id="crypto-id"></select>
+        </section>
+
+        <section>
+          <h2>Metals</h2>
+          <div class="row">
+            <label class="opt">
+              <input type="checkbox" id="include-metals" />
+              Include metals in briefing
+            </label>
+          </div>
+          <div class="label">Metal</div>
+          <div class="seg" id="metal-symbol" role="group" aria-label="Metal"></div>
+        </section>
+
+        <section>
+          <h2>Ingested notes</h2>
+          <p class="hint">
+            When Notes ingest saves X / YouTube links into memory, Alfred can mention them in the
+            briefing (including failed loads). Turn off to skip that section.
+          </p>
+          <div class="row">
+            <label class="opt">
+              <input type="checkbox" id="include-ingested-notes" />
+              Include ingested notes in briefing
+            </label>
+          </div>
+        </section>
+
+        <section class="span-2" id="section-commute">
+          <h2>Commute</h2>
+          <p class="hint">
+            TomTom traffic between home and work. Before the switch time, the brief is the drive
+            to work. At that time and after, it is the drive home. This Mac needs a
+            <code>TOMTOM_API_KEY</code> (free monthly volume, no card).
+          </p>
+          <div class="row">
+            <label class="opt">
+              <input type="checkbox" id="include-commute" />
+              Include commute in briefing
+            </label>
+          </div>
+          <div class="label">Home</div>
+          <input id="home-address" type="text" placeholder="123 Home Street, City" autocomplete="street-address" />
+          <div class="label" style="margin-top: 0.8rem">Work</div>
+          <input id="work-address" type="text" placeholder="456 Work Plaza, City" autocomplete="street-address" />
+          <div class="label" style="margin-top: 0.8rem">Switch time</div>
+          <input id="commute-switch" type="time" value="15:00" />
+        </section>
+
+        <section class="span-2">
+          <h2>News sources</h2>
+          <p class="hint">Pick up to 10 sources. Headlines are pulled from their RSS feeds.</p>
+          <div class="check-grid" id="news-sources"></div>
+        </section>
+
+        <section class="span-2">
+          <h2>Agenda</h2>
+          <p class="hint">
+            Events on today's date from the calendars you check are included in the daily briefing.
+            Only calendars with Read or Write access are listed.
+          </p>
+          <p class="hint hidden" id="agenda-empty">
+            No calendars are open yet. Set Read or Write under Context &amp; Action Gateway.
+          </p>
+          <div class="check-grid" id="agenda-calendars"></div>
+        </section>
+
+        <section id="section-fitness" class="hidden">
+          <h2>FitnessAlly</h2>
+          <p class="hint" id="fitness-provides">
+            Training, meals, medicine, and the next embodiment practice from the FitnessAlly day plan.
+          </p>
+          <div class="row">
+            <label class="opt">
+              <input type="checkbox" id="include-fitness" />
+              Include FitnessAlly in the briefing
+            </label>
+          </div>
+        </section>
+
+        <section id="section-finance" class="hidden">
+          <h2>Helmsman</h2>
+          <p class="hint" id="finance-provides">
+            Bills, cards, debts, and payoff plan from Helmsman.
+          </p>
+          <div class="row">
+            <label class="opt">
+              <input type="checkbox" id="include-finance" />
+              Include Helmsman in the briefing
+            </label>
+          </div>
+        </section>
+
+        <section>
+          <h2>Soft offer</h2>
+          <p class="hint">
+            Alfred asks “Would you like the daily briefing now?” once per briefing day (cascade,
+            GPT-Live, and Speech Engine). Reset clears that for today so the next talk turn in any
+            of those modes can offer again.
+          </p>
+          <button type="button" class="reset" id="reset-offer">Reset offer</button>
+        </section>
+
+        <div class="actions">
+          <button type="button" class="save" id="save">Save preferences</button>
+          <span id="status"></span>
         </div>
-        <div id="modules"></div>
-      </section>
-
-      <section>
-        <h2>Crypto</h2>
-        <div class="row">
-          <label class="opt">
-            <input type="checkbox" id="include-crypto" />
-            Include crypto in briefing
-          </label>
-        </div>
-        <div class="label">Asset</div>
-        <select id="crypto-id"></select>
-      </section>
-
-      <section>
-        <h2>Metals</h2>
-        <div class="row">
-          <label class="opt">
-            <input type="checkbox" id="include-metals" />
-            Include metals in briefing
-          </label>
-        </div>
-        <div class="label">Metal</div>
-        <div class="seg" id="metal-symbol" role="group" aria-label="Metal"></div>
-      </section>
-
-      <section>
-        <h2>News sources</h2>
-        <p class="hint">Pick up to 10 sources. Headlines are pulled from their RSS feeds.</p>
-        <div class="check-grid" id="news-sources"></div>
-      </section>
-
-      <section>
-        <h2>Ingested notes</h2>
-        <p class="hint">
-          When Notes ingest saves X / YouTube links into memory, Alfred can mention them in the
-          briefing (including failed loads). Turn off to skip that section.
-        </p>
-        <div class="row">
-          <label class="opt">
-            <input type="checkbox" id="include-ingested-notes" />
-            Include ingested notes in briefing
-          </label>
-        </div>
-      </section>
-
-      <section>
-        <h2>Agenda</h2>
-        <p class="hint">
-          Events on today's date from the calendars you check are included in the daily briefing.
-          Only calendars with Read or Write access are listed.
-        </p>
-        <p class="hint hidden" id="agenda-empty">
-          No calendars are open yet. Set Read or Write under Context &amp; Action Gateway.
-        </p>
-        <div class="check-grid" id="agenda-calendars"></div>
-      </section>
-
-      <section>
-        <h2>Medicine</h2>
-        <p class="hint">
-          Morning items from Settings → Medicine can be spoken in this daily briefing. Mid-day and
-          evening stay off until those briefings exist.
-        </p>
-        <div class="row">
-          <label class="opt">
-            <input type="checkbox" id="include-medicine-morning" />
-            Include morning medicine in the briefing
-          </label>
-          <label class="opt disabled">
-            <input type="checkbox" id="include-medicine-midday" disabled />
-            Include mid-day medicine in the briefing
-          </label>
-          <label class="opt disabled">
-            <input type="checkbox" id="include-medicine-evening" disabled />
-            Include evening medicine in the briefing
-          </label>
-        </div>
-      </section>
-
-      <section>
-        <h2>Soft offer</h2>
-        <p class="hint">
-          Alfred asks “Would you like the daily briefing now?” once per briefing day (cascade,
-          GPT-Live, and Speech Engine). Reset clears that for today so the next talk turn in any
-          of those modes can offer again.
-        </p>
-        <button type="button" class="reset" id="reset-offer">Reset offer</button>
-      </section>
-
-      <div class="actions">
-        <button type="button" class="save" id="save">Save preferences</button>
-        <span id="status"></span>
       </div>
     </main>
     <script src="/alfred-base.js"></script>
@@ -480,11 +542,13 @@
         document.getElementById("include-ingested-notes").checked = Boolean(
           prefs.includeIngestedNotes !== false,
         );
-        document.getElementById("include-medicine-morning").checked = Boolean(
-          prefs.includeMedicineMorning,
-        );
-        document.getElementById("include-medicine-midday").checked = false;
-        document.getElementById("include-medicine-evening").checked = false;
+        document.getElementById("include-fitness").checked = prefs.includeFitness !== false;
+        document.getElementById("include-finance").checked = prefs.includeFinance !== false;
+        document.getElementById("include-commute").checked = Boolean(prefs.includeCommute);
+        document.getElementById("home-address").value = prefs.homeAddress || "";
+        document.getElementById("work-address").value = prefs.workAddress || "";
+        document.getElementById("commute-switch").value = prefs.commuteSwitchTime || "15:00";
+        paintIntegrations();
 
         renderChecks("news-sources", catalog.newsSources, prefs.newsSources || []);
         const listed = Array.isArray(catalog.calendars);
@@ -493,6 +557,25 @@
         document.getElementById("agenda-empty").classList.toggle("hidden", !listed || calendars.length > 0);
         paintModules();
         syncDependent();
+      }
+
+      function paintIntegrations() {
+        const sources = Array.isArray(catalog.integrations) ? catalog.integrations : [];
+        const byId = Object.fromEntries(sources.map((source) => [source.id, source]));
+        const fitness = byId.fitness;
+        const finance = byId.finance;
+        const fitnessSection = document.getElementById("section-fitness");
+        const financeSection = document.getElementById("section-finance");
+        fitnessSection.classList.toggle("hidden", !fitness?.connected);
+        financeSection.classList.toggle("hidden", !finance?.connected);
+        if (fitness?.provides?.length) {
+          document.getElementById("fitness-provides").textContent =
+            `Can provide: ${fitness.provides.join(", ")}. Turn this off to leave training, meals, medicine, and embodiment practice out of the daily brief.`;
+        }
+        if (finance?.provides?.length) {
+          document.getElementById("finance-provides").textContent =
+            `Can provide: ${finance.provides.join(", ")}. Turn this off to leave Helmsman out of the daily brief.`;
+        }
       }
 
       function collect() {
@@ -505,9 +588,12 @@
           includeMetals: document.getElementById("include-metals").checked,
           metalSymbol: prefs.metalSymbol,
           includeIngestedNotes: document.getElementById("include-ingested-notes").checked,
-          includeMedicineMorning: document.getElementById("include-medicine-morning").checked,
-          includeMedicineMidday: false,
-          includeMedicineEvening: false,
+          includeFitness: document.getElementById("include-fitness").checked,
+          includeFinance: document.getElementById("include-finance").checked,
+          includeCommute: document.getElementById("include-commute").checked,
+          homeAddress: document.getElementById("home-address").value.trim(),
+          workAddress: document.getElementById("work-address").value.trim(),
+          commuteSwitchTime: document.getElementById("commute-switch").value || "15:00",
           newsSources: news,
           agendaCalendarIds: selectedIds("agenda-calendars"),
         };
@@ -594,7 +680,7 @@
         try {
           const res = await fetch(api("/briefing/reset-offer"), { method: "POST" });
           if (!res.ok) throw new Error(`Reset failed (${res.status})`);
-          setStatus("Offer reset — next talk turn can ask again.", "ok");
+          setStatus("Offer reset and briefing cache cleared — next talk turn can ask again.", "ok");
         } catch (err) {
           setStatus(err instanceof Error ? err.message : String(err), "err");
         } finally {

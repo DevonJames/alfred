@@ -1,5 +1,7 @@
 import {
+  chatModelById,
   createId,
+  resolveChatModelId,
   type ArbitrationOutcome,
   type CancellationReason,
   type ConversationTurn,
@@ -13,6 +15,7 @@ import {
 } from "@alfred/contracts";
 import type { PersistenceBundle } from "@alfred/persistence";
 import type { Clock } from "./clock.js";
+import { isLocalOnly, selectLlmProviderIds } from "./inference-policy.js";
 import { EventLedger } from "./event-ledger.js";
 import { StickyFailoverController } from "./failover.js";
 import {
@@ -66,6 +69,11 @@ export interface SessionOrchestratorOptions {
   speech?: SpeechDeliveryOptions;
   /** Cascade voice tools: reminders, durable memory, weather, lights. */
   conversational?: ConversationalPorts;
+  /**
+   * When false, the session offers no tools and does not run harness shortcuts.
+   * Omitted means Alfred's existing tools stay available.
+   */
+  toolsEnabled?: boolean;
 }
 
 export interface UserUtteranceInput {
@@ -82,6 +90,10 @@ export interface UserUtteranceInput {
   imageDataUrls?: string[];
   /** Stream token deltas to an HTTP host as they arrive. */
   onToken?: (delta: string) => void;
+  /** Chat-catalog model id (gpt-5.6-terra, grok-4.6, …). */
+  modelId?: string;
+  /** Project chat, or global / none when the chat is not in a project. */
+  memoryScope?: { projectId?: string; mode?: "global" | "none" };
 }
 
 export interface SessionSnapshot {
@@ -131,6 +143,7 @@ export class SessionOrchestrator {
   private turnImageDataUrls?: string[];
   private turnOnToken?: (delta: string) => void;
   private turnDueReminders: DueReminderSummary[] = [];
+  private chatModelId?: string;
 
   constructor(private readonly opts: SessionOrchestratorOptions) {
     this.sessionId = opts.sessionId ?? createId("sess");
@@ -183,6 +196,10 @@ export class SessionOrchestrator {
     }
 
     await this.fsm.transition("Listening", "session.start");
+  }
+
+  setChatModel(modelId: string | undefined): void {
+    this.chatModelId = modelId?.trim() ? resolveChatModelId(modelId) : undefined;
   }
 
   getState() {
@@ -266,6 +283,7 @@ export class SessionOrchestrator {
    * Routes to addendum / backchannel / interruption / normal turn based on state.
    */
   async handleUserUtterance(input: UserUtteranceInput): Promise<void> {
+    if (input.modelId) this.setChatModel(input.modelId);
     this.turnExtraSystem = input.extraSystem;
     this.turnImageDataUrls = input.imageDataUrls;
     this.turnOnToken = input.onToken;
@@ -337,7 +355,8 @@ export class SessionOrchestrator {
         text,
         profileId: this.opts.profileId,
         sessionId: this.sessionId,
-        limit: 5,
+        limit: 10,
+        memoryScope: input.memoryScope,
       });
       await this.events.emit({
         sessionId: this.sessionId,
@@ -352,22 +371,24 @@ export class SessionOrchestrator {
         turnId: turn.id,
         role: "user",
         text,
-        metadata: {},
+        metadata: { memoryScope: input.memoryScope },
       });
 
-      // Lightweight tool intent for simulator: "delegate:category:description"
-      const delegation = parseDelegateIntent(text);
-      if (delegation) {
-        await this.runDelegation(turn, delegation.category, delegation.description);
-        return;
-      }
-      if (looksLikeDocsIngestTask(text)) {
-        await this.runDelegation(turn, "research", text);
-        return;
-      }
-      if (looksLikeXIngestTask(text)) {
-        await this.runDelegation(turn, "research", text);
-        return;
+      if (this.toolsAreEnabled()) {
+        // Lightweight tool intent for simulator: "delegate:category:description"
+        const delegation = parseDelegateIntent(text);
+        if (delegation) {
+          await this.runDelegation(turn, delegation.category, delegation.description);
+          return;
+        }
+        if (looksLikeDocsIngestTask(text)) {
+          await this.runDelegation(turn, "research", text);
+          return;
+        }
+        if (looksLikeXIngestTask(text)) {
+          await this.runDelegation(turn, "research", text);
+          return;
+        }
       }
 
       await this.fsm.transition("GeneratingResponse", "llm.start", { turnId: turn.id });
@@ -384,7 +405,7 @@ export class SessionOrchestrator {
           .map((t) => ({ role: t.role, text: t.text })),
         personaContext: this.opts.personaContext,
         retrievedMemory: memory.items,
-        availableCapabilities: conversationalCapabilities(this.opts.conversational),
+        availableCapabilities: this.availableCapabilities(),
         dueReminders: this.turnDueReminders,
         mode: "initial",
         lateAddenda: [],
@@ -509,7 +530,7 @@ export class SessionOrchestrator {
       lateAddenda: addenda,
       mode: "addendum",
       agentResults: [],
-      availableCapabilities: conversationalCapabilities(this.opts.conversational),
+      availableCapabilities: this.availableCapabilities(),
       dueReminders: this.turnDueReminders,
     });
 
@@ -700,7 +721,7 @@ export class SessionOrchestrator {
       mode,
       lateAddenda: [],
       agentResults: [],
-      availableCapabilities: conversationalCapabilities(this.opts.conversational),
+      availableCapabilities: this.availableCapabilities(),
       dueReminders: this.turnDueReminders,
     });
     const text = await this.generateWithFailover(prompt.messages, responseId, turn.id);
@@ -782,7 +803,7 @@ export class SessionOrchestrator {
       agentResults: [result],
       mode: "initial",
       lateAddenda: [],
-      availableCapabilities: conversationalCapabilities(this.opts.conversational),
+      availableCapabilities: this.availableCapabilities(),
       dueReminders: this.turnDueReminders,
     });
     const text = await this.generateWithFailover(prompt.messages, responseId, turn.id);
@@ -842,14 +863,18 @@ export class SessionOrchestrator {
     this.isGenerating = true;
     this.generationAbort = new AbortController();
     try {
-      if (this.config.pipeline.mode === "unified") {
+      if (this.config.pipeline.mode === "unified" && !isLocalOnly()) {
         return await this.generateUnified(messages, responseId, turnId, segmentKind);
       }
       await this.llmFailover?.maybeRestorePrimary();
-      const maxAttempts = this.llmFailover?.getState().orderedProviderIds.length ?? 1;
+      const baseOrdered = this.llmFailover?.getState().orderedProviderIds ?? [];
+      const preferredId = chatModelById(this.chatModelId)?.llmProviderId;
+      const ordered = selectLlmProviderIds(baseOrdered, preferredId);
+      const maxAttempts = ordered.length || 1;
       let lastError: unknown;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const llmId = this.llmFailover!.getActiveProviderId();
+        const llmId = ordered[attempt] ?? this.llmFailover?.getActiveProviderId();
+        if (!llmId) break;
         try {
           const llm = this.opts.providers.getLlm(llmId);
           let text = "";
@@ -859,22 +884,25 @@ export class SessionOrchestrator {
             signal: this.generationAbort.signal,
             correlationId: turnId,
             imageDataUrls: this.turnImageDataUrls,
-            tools: [
-              {
-                name: "delegate_task",
-                description:
-                  "Delegate an external action. Use category calendar for this Mac's calendars, and put the user's own wording in taskDescription, including the clock time and calendar name. If they answer a question about the time or calendar, call this again with that answer and the original request. Use category household for camera or approvals. Other categories cover ingest, coding, and email.",
-                parameters: {
-                  type: "object",
-                  properties: {
-                    category: { type: "string" },
-                    taskDescription: { type: "string" },
+            model: this.chatModelId,
+            tools: this.toolsAreEnabled()
+              ? [
+                  {
+                    name: "delegate_task",
+                    description:
+                      "Delegate an external action. Use category calendar for this Mac's calendars, and put the user's own wording in taskDescription, including the clock time and calendar name. If they answer a question about the time or calendar, call this again with that answer and the original request. Use category household for camera or approvals. Other categories cover ingest, coding, and email.",
+                    parameters: {
+                      type: "object",
+                      properties: {
+                        category: { type: "string" },
+                        taskDescription: { type: "string" },
+                      },
+                      required: ["category", "taskDescription"],
+                    },
                   },
-                  required: ["category", "taskDescription"],
-                },
-              },
-              ...conversationalToolSchemas(this.opts.conversational),
-            ],
+                  ...conversationalToolSchemas(this.opts.conversational),
+                ]
+              : [],
           })) {
             if (chunk.type === "error") {
               throw Object.assign(new Error(chunk.error ?? "llm error"), {
@@ -891,7 +919,7 @@ export class SessionOrchestrator {
             }
           }
           const streamed = text;
-          if (toolCall?.toolName === "delegate_task") {
+          if (this.toolsAreEnabled() && toolCall?.toolName === "delegate_task") {
             const description = String(toolCall.toolArgs?.taskDescription ?? "");
             const category = (toolCall.toolArgs?.category as TaskCategory | undefined) ?? "research";
             if (description) {
@@ -908,12 +936,14 @@ export class SessionOrchestrator {
               text = result.output || result.error || text;
             }
           }
-          const applied = await applyConversationalTool(
-            toolCall?.toolName,
-            toolCall?.toolArgs ?? {},
-            this.opts.conversational,
-            this.turnDueReminders,
-          );
+          const applied = this.toolsAreEnabled()
+            ? await applyConversationalTool(
+                toolCall?.toolName,
+                toolCall?.toolArgs ?? {},
+                this.opts.conversational,
+                this.turnDueReminders,
+              )
+            : null;
           if (applied) {
             text = applied.mode === "replace" ? applied.speech : text.trim() || applied.speech;
           }
@@ -1126,6 +1156,15 @@ export class SessionOrchestrator {
         : undefined;
       this.unifiedFailover = undefined;
     }
+  }
+
+  private toolsAreEnabled(): boolean {
+    return this.opts.toolsEnabled !== false;
+  }
+
+  private availableCapabilities(): string[] {
+    if (!this.toolsAreEnabled()) return [];
+    return conversationalCapabilities(this.opts.conversational);
   }
 
   private async loadDueReminders(): Promise<DueReminderSummary[]> {

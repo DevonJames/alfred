@@ -1,25 +1,28 @@
 const CHANNEL = "alfred.shell";
 
-/** @typedef {"voice" | "brief" | "notes" | "graph" | "graphBeta" | "vectors" | "ingest" | "claim" | "gateway" | "agenda" | "reminders" | "weeklyPlan" | "medicine"} Screen */
+/** @typedef {"voice" | "brief" | "notes" | "intelligence" | "graph" | "graphBeta" | "vectors" | "ingest" | "claim" | "gateway" | "agenda" | "reminders" | "weeklyPlan" | "voiceSettings" | "interfaceSettings" | "memorySettings"} Screen */
 
 const SCREENS = {
   voice: { title: "Talk", src: null },
   brief: { title: "Briefing", src: "/briefing" },
   notes: { title: "Notes", src: "/notes" },
+  intelligence: { title: "Intelligence Box", src: "/intelligence" },
   gateway: { title: "Gateway", src: "/gateway" },
   agenda: { title: "Agenda", src: "/agenda" },
   weeklyPlan: { title: "Weekly plan", src: "/agenda/standard-plan" },
-  medicine: { title: "Medicine", src: "/medicine" },
   reminders: { title: "Reminders", src: "/reminders" },
   graph: { title: "Graph", src: "/memory/graph" },
   graphBeta: { title: "Graph (beta)", src: "/memory/graph-beta" },
   vectors: { title: "Vector Explorer", src: "/vector-explorer" },
   ingest: { title: "Ingest", src: "/memory/ingest" },
   claim: { title: "Claim", src: "/connect/claim" },
+  voiceSettings: { title: "Voice", src: "/settings/voice" },
+  interfaceSettings: { title: "Interface", src: "/settings/interface" },
+  memorySettings: { title: "Memory", src: "/settings/memory" },
 };
 
 const MEMORY_SCREENS = new Set(["graph", "graphBeta", "vectors", "ingest"]);
-const SETTINGS_SCREENS = new Set(["weeklyPlan", "medicine", "brief", "gateway", "notes", "claim"]);
+const SETTINGS_SCREENS = new Set(["weeklyPlan", "brief", "gateway", "claim", "voiceSettings", "interfaceSettings", "memorySettings"]);
 
 const nav = document.getElementById("shell-nav");
 const voiceFrame = document.getElementById("voice-frame");
@@ -61,7 +64,10 @@ function screenFromHash() {
   if (raw === "graphbeta" || raw === "graph-beta") return "graphBeta";
   if (raw === "vectors" || raw === "vector" || raw === "vector-explorer") return "vectors";
   if (raw === "weeklyplan" || raw === "weekly-plan") return "weeklyPlan";
-  if (raw === "medicine" || raw === "medicines" || raw === "supplements") return "medicine";
+  if (raw === "voicesettings" || raw === "voice-settings" || raw === "voice-settings") return "voiceSettings";
+  if (raw === "interface" || raw === "interfacesettings" || raw === "interface-settings") return "interfaceSettings";
+  if (raw === "memorysettings" || raw === "memory-settings") return "memorySettings";
+  if (raw === "intelligence" || raw === "models" || raw === "intelligence-box") return "intelligence";
   if (raw === "graph" || raw === "ingest" || raw === "claim" || raw === "voice" || raw === "brief" || raw === "notes" || raw === "gateway" || raw === "agenda" || raw === "reminders")
     return raw;
   return "voice";
@@ -128,14 +134,15 @@ function applyScreen(next, opts = {}) {
       (next === "notes" && current.startsWith("/notes")) ||
       (next === "gateway" && current.startsWith("/gateway")) ||
       (next === "weeklyPlan" && current.startsWith("/agenda/standard-plan")) ||
-      (next === "medicine" && current.startsWith("/medicine")) ||
       (next === "agenda" && current.startsWith("/agenda") && !current.startsWith("/agenda/standard-plan")) ||
       (next === "reminders" && current.startsWith("/reminders")) ||
       (next === "graphBeta" && isGraphBetaPath(current)) ||
       (next === "graph" && isClassicGraphPath(current)) ||
       (next === "vectors" && isVectorExplorerPath(current)) ||
       (next === "ingest" && current.startsWith("/memory/ingest")) ||
-      (next === "claim" && current.startsWith("/connect/claim"));
+      (next === "claim" && current.startsWith("/connect/claim")) ||
+      (next === "voiceSettings" && current.startsWith("/settings/voice")) ||
+      (next === "memorySettings" && current.startsWith("/settings/memory"));
     const canonical = src ? localPath(src) : "";
     const onCanonical = !canonical || current === canonical || current === `${canonical}/`;
     const frameSrc = href || src;
@@ -327,10 +334,11 @@ contentFrame.addEventListener("load", () => {
     else if (isVectorExplorerPath(path)) applyScreen("vectors", { persistHash: true });
     else if (path.startsWith("/memory/ingest")) applyScreen("ingest", { persistHash: true });
     else if (path.startsWith("/connect/claim")) applyScreen("claim", { persistHash: true });
+    else if (path.startsWith("/settings/voice")) applyScreen("voiceSettings", { persistHash: true });
+    else if (path.startsWith("/settings/memory")) applyScreen("memorySettings", { persistHash: true });
     else if (path.startsWith("/notes")) applyScreen("notes", { persistHash: true });
     else if (path.startsWith("/gateway")) applyScreen("gateway", { persistHash: true });
     else if (path === "/agenda/standard-plan" || path.startsWith("/agenda/standard-plan/")) applyScreen("weeklyPlan", { persistHash: true });
-    else if (path === "/medicine" || path.startsWith("/medicine/")) applyScreen("medicine", { persistHash: true });
     else if (path.startsWith("/agenda")) applyScreen("agenda", { persistHash: true });
     else if (path.startsWith("/reminders")) applyScreen("reminders", { persistHash: true });
     else if (path === "/" || path === "") applyScreen("voice");
@@ -339,5 +347,7 @@ contentFrame.addEventListener("load", () => {
   }
 });
 
-voiceFrame.src = url("/voice/");
 applyScreen(screenFromHash());
+window.addEventListener("load", () => {
+  voiceFrame.src = url("/voice/");
+});

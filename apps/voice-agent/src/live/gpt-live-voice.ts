@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { readSelectedGptLiveVoice } from "../voice-choice-file.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -134,6 +135,16 @@ export async function resolveGptLiveVoice(opts?: {
   writeCache?: (cache: VoiceCache) => Promise<void>;
 }): Promise<ResolvedGptLiveVoice> {
   const env = opts?.env ?? process.env;
+  if (!opts?.env) {
+    const chosen = readSelectedGptLiveVoice();
+    if (chosen?.id) {
+      return {
+        voice: { id: chosen.id },
+        instruction: chosen.prompt,
+        source: "id",
+      };
+    }
+  }
   const explicitId = env.ALFRED_GPT_LIVE_VOICE_ID?.trim();
   if (explicitId) {
     const id = explicitId.startsWith("voice_") ? explicitId : explicitId;

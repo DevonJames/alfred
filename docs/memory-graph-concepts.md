@@ -1,0 +1,11 @@
+# Memory graph concepts
+
+Memory is stored as typed records. Each record carries a stable **DID** ([Decentralized Identifiers](https://www.w3.org/TR/did-core/)) so anything in the graph can point at anything else by address. A DID may name the continuing entity, or—by attaching a cryptographic content hash—pin an exact historical revision of that entity. Hashes are computed over a canonical form of the record body, so identity of *bytes* and identity of *meaning* stay distinct but linked.
+
+Record meaning is expressed with **[Schema.org](https://schema.org/)** types and properties wherever a fit exists (`Person`, `Organization`, `Place`, `Event`, `CreativeWork`, contact fields, dates, and so on). Where Schema.org does not cover an assistant-specific need—confidence, visibility, assertion kind, self-identity, soft supersession—we attach a small **custom metadata** object alongside the Schema.org payload. The Schema.org layer stays portable; the custom layer stays thin and explicit.
+
+Relationships are not buried in folder paths. They live **inside records** as **reference fields**: named properties whose values are DIDs (or lists of DIDs). A fact is usually a first-class record in its own right—an assertion with a subject, a predicate, and an object—each end held as a reference. That makes every claim independently addressable, timestamped, and attributable, instead of a disposable edge with no history of its own.
+
+From those reference fields the system builds a navigable graph index: outgoing links (“what does this record point to?”) and incoming links (“what points here?”). Graph search uses that index together with full-text over Schema.org names, aliases, and descriptions. Queries that never name the answer—“who is my manager?”, “who lives in my building and works with me?”—are answered by walking references from a known anchor (often the user’s own person record) rather than hoping the right string appears in the question. Named entities in a query seed the walk; reverse links find assertions *about* someone when only a role or place is mentioned.
+
+Because addresses are DIDs and payloads prefer Schema.org, the same records remain intelligible to other tools that speak those standards, while reference fields keep the graph cheap to rebuild, traverse, and search without locking semantics into a proprietary store format.

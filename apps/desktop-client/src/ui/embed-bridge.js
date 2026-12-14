@@ -23,7 +23,6 @@
     if (path.startsWith("/notes") && !pathname.includes(".")) return "notes";
     if (path.startsWith("/gateway") && !pathname.includes(".")) return "gateway";
     if (path === "/agenda/standard-plan" || path.startsWith("/agenda/standard-plan/")) return "weeklyPlan";
-    if (path === "/medicine" || path.startsWith("/medicine/")) return "medicine";
     if (path.startsWith("/agenda") && !pathname.includes(".")) return "agenda";
     if (path.startsWith("/connect/claim") && !pathname.includes(".")) return "claim";
     return null;

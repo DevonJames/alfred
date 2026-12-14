@@ -16,13 +16,15 @@ import {
 } from "@alfred/calendar-gateway";
 import { Hono } from "hono";
 import { agendaBriefingEvents } from "../lib/agenda-briefing.js";
+import { listBriefingIntegrationSources } from "../lib/briefing-integrations.js";
 import { oipForProfile } from "../lib/oip-memory.js";
 import { loadTaskReminders } from "../lib/message-commitments.js";
 import { requireDevice } from "../middleware/require-device.js";
 
 export const briefingRouter = new Hono();
 
-briefingRouter.use("*", requireDevice);
+briefingRouter.use("/briefing", requireDevice);
+briefingRouter.use("/briefing/*", requireDevice);
 
 function profileId(): string {
   return process.env.ALFRED_PROFILE_ID ?? "profile.default";
@@ -80,6 +82,7 @@ briefingRouter.get("/briefing/prefs", async (c) => {
   } catch (err) {
     console.warn("[briefing] agenda calendars", err instanceof Error ? err.message : err);
   }
+  const integrations = await listBriefingIntegrationSources();
   return c.json({
     prefs,
     catalog: {
@@ -91,6 +94,7 @@ briefingRouter.get("/briefing/prefs", async (c) => {
       ],
       newsSources: NEWS_SOURCE_OPTIONS,
       calendars,
+      integrations,
       launchesModes: [
         { id: "on", label: "On" },
         { id: "off", label: "Off" },

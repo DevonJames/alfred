@@ -27,6 +27,17 @@ describe("parseSituationalIntent", () => {
     });
   });
 
+  it("does not treat a writing request as weather alerts or a meal-plan lookup", () => {
+    expect(
+      parseSituationalIntent(
+        "My early warning signs are here. I will use FitnessAlly for making meal plans.",
+      ),
+    ).toBeNull();
+    const writing = `Ok, one more change I want you to make. ${"I am writing a personal plan. ".repeat(40)} My early warning signs. FitnessAlly for making meal plans. What I actually want here.`;
+    expect(writing.length).toBeGreaterThan(720);
+    expect(parseSituationalIntent(writing)).toBeNull();
+  });
+
   it("parses space weather without treating it as a forecast", () => {
     expect(parseSituationalIntent("Is there a geomagnetic storm?")).toEqual({
       tool: "space_weather",

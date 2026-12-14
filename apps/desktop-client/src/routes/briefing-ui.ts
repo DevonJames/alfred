@@ -21,6 +21,7 @@ import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { listBriefingIntegrationSources } from "../lib/briefing-integrations.js";
 import { getBriefingHud, greetingLlm, resetSpeechEngineBriefingOffer } from "../lib/speech-engine.js";
 
 const uiDir = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
@@ -72,6 +73,7 @@ briefingUiRouter.get("/prefs", async (c) => {
   } catch (err) {
     console.warn("[briefing] agenda calendars", err instanceof Error ? err.message : err);
   }
+  const integrations = await listBriefingIntegrationSources();
   return c.json({
     prefs,
     modules,
@@ -84,6 +86,7 @@ briefingUiRouter.get("/prefs", async (c) => {
       ],
       newsSources: NEWS_SOURCE_OPTIONS,
       calendars,
+      integrations,
       launchesModes: [
         { id: "on", label: "On" },
         { id: "off", label: "Off" },
@@ -154,11 +157,13 @@ briefingUiRouter.put("/prefs", async (c) => {
   return c.json({ prefs: next, saved: true });
 });
 
-/** POST /briefing/reset-offer — clear today's offer/play state so soft-offer can fire again. */
+/** POST /briefing/reset-offer — clear today's offer/play state and briefing cache. */
 briefingUiRouter.post("/reset-offer", async (c) => {
   try {
+    const briefing = createBriefingController({});
     await resetSpeechEngineBriefingOffer();
-    return c.json({ reset: true });
+    await briefing.invalidateTodayCache();
+    return c.json({ reset: true, cacheInvalidated: true });
   } catch (err) {
     return c.json(
       { error: err instanceof Error ? err.message : String(err) },

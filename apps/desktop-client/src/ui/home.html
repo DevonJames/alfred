@@ -27,7 +27,10 @@
       html,
       body {
         margin: 0;
+        width: 100%;
         height: 100%;
+        min-width: 0;
+        min-height: 0;
         overflow: hidden;
         background: var(--bg);
         color: var(--fg);
@@ -35,13 +38,15 @@
       }
       body {
         display: grid;
-        grid-template-rows: var(--nav-h) 1fr;
+        grid-template-rows: auto minmax(0, 1fr);
       }
       .shell-nav {
         display: flex;
         align-items: center;
+        flex-wrap: wrap;
+        min-width: 0;
         gap: 0.35rem;
-        padding: 0 0.85rem;
+        padding: 0.35rem 0.85rem;
         border-bottom: 1px solid var(--line);
         background: rgba(8, 12, 18, 0.94);
         z-index: 5;
@@ -137,7 +142,10 @@
       }
       .stage {
         position: relative;
+        min-width: 0;
         min-height: 0;
+        width: 100%;
+        height: 100%;
       }
       iframe {
         position: absolute;
@@ -239,6 +247,8 @@
     <nav class="shell-nav" id="shell-nav">
       <span class="brand">ALFRED</span>
       <button type="button" data-screen="voice" class="active">Talk</button>
+      <button type="button" data-screen="notes">Notes</button>
+      <button type="button" data-screen="intelligence">Intelligence</button>
       <button type="button" data-screen="agenda">Agenda</button>
       <button type="button" data-screen="reminders">Reminders</button>
       <div class="nav-menu" data-menu="memory">
@@ -257,11 +267,12 @@
           Settings
         </button>
         <div class="nav-menu-panel" role="menu">
+          <button type="button" data-screen="interfaceSettings" role="menuitem">Interface</button>
+          <button type="button" data-screen="memorySettings" role="menuitem">Memory</button>
+          <button type="button" data-screen="voiceSettings" role="menuitem">Voice</button>
           <button type="button" data-screen="weeklyPlan" role="menuitem">Weekly plan</button>
-          <button type="button" data-screen="medicine" role="menuitem">Medicine</button>
           <button type="button" data-screen="brief" role="menuitem">Briefing</button>
           <button type="button" data-screen="gateway" role="menuitem">Gateway</button>
-          <button type="button" data-screen="notes" role="menuitem">Notes</button>
           <button type="button" data-screen="claim" role="menuitem">Claim</button>
         </div>
       </div>
@@ -272,9 +283,9 @@
         id="voice-frame"
         class="is-front"
         title="Alfred talk"
-        allow="microphone; autoplay"
+        allow="microphone; camera; display-capture; autoplay"
       ></iframe>
-      <iframe id="content-frame" class="is-hidden" title="Alfred" allow="microphone; autoplay"></iframe>
+      <iframe id="content-frame" class="is-hidden" title="Alfred" allow="microphone; camera; display-capture; autoplay"></iframe>
     </div>
     <button id="voice-pip" type="button" hidden>
       <canvas id="pip-wave" width="320" height="44" aria-hidden="true"></canvas>

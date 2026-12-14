@@ -269,6 +269,22 @@ export async function defaultLinkProposer(input: {
   catalog: CatalogEntry[];
   catalogText: string;
 }): Promise<DiscoveryProposal> {
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  const local = await completeChatIfLocal({
+    messages: [
+      {
+        role: "system",
+        content: "You propose memory links as JSON. Never invent facts that are not in the catalog.",
+      },
+      { role: "user", content: linkDiscoveryPrompt(input.catalogText) },
+    ],
+    json: true,
+    temperature: 0,
+  }).catch(() => {
+    throw new Error("Local model is not running. Start one from Intelligence Box.");
+  });
+  if (local !== undefined) return parseDiscoveryProposal(local);
+
   const key = process.env.OPENAI_API_KEY?.trim();
   if (!key) {
     throw new Error("Find connections needs OPENAI_API_KEY");

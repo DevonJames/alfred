@@ -27,6 +27,9 @@ export interface NoteWorkItem {
   template: AudioNoteTemplate;
   attendees: string[];
   durationSeconds?: number;
+  expectedVideos?: number;
+  expectedAsides?: number;
+  projectIds?: string[];
   profileId?: string;
   folderId?: string;
   folderLabel?: string;

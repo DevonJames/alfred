@@ -45,9 +45,11 @@ export async function listNotesIngestSources(
 ): Promise<NotesIngestSourceList> {
   const sources = await loadXSources(profileId);
   const ledger = await loadXLedger(profileId);
+  const rows = sources.map((source) => rowForSource(source, ledger));
+  rows.reverse();
   return {
     schedule: notesIngestSchedule(),
-    sources: sources.map((source) => rowForSource(source, ledger)),
+    sources: rows,
   };
 }
 

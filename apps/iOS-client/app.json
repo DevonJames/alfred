@@ -20,8 +20,9 @@
       "icon": "./assets/icon.png",
       "infoPlist": {
         "CFBundleDisplayName": "Alfred",
-        "NSMicrophoneUsageDescription": "Alfred listens only while you're speaking to it, and sends what you say to your own Mac to answer. Nothing is recorded or stored on this phone.",
-        "NSPhotoLibraryUsageDescription": "Attach photos for Alfred to remember, or bottle photos for your medicine schedule. They're sent to your Mac and stored there.",
+        "NSMicrophoneUsageDescription": "Alfred uses the microphone for voice conversation, including while the phone is locked in continuous mode, and for live meeting notes. Audio is sent to your Mac — nothing is stored as a recording on this phone except the note you choose to save.",
+        "NSSpeechRecognitionUsageDescription": "Alfred transcribes a live note on this phone so it can hear when you address him during a meeting. The recording itself is saved on your Mac.",
+        "NSPhotoLibraryUsageDescription": "Attach photos to a note or memory, or photograph medicine bottles. They're sent to your Mac and stored there.",
         "NSPhotoLibraryAddUsageDescription": "Pictures you take during a recording are also saved to your photo library.",
         "NSCameraUsageDescription": "Scan a claim code to link this phone, photograph medicine bottles, or capture slides while recording a note.",
         "NSLocalNetworkUsageDescription": "Alfred looks for your Mac on your local network first, so your conversation never leaves the house when it doesn't have to.",
@@ -55,7 +56,7 @@
       [
         "expo-audio",
         {
-          "microphonePermission": "Alfred listens only while you're speaking to it, and sends what you say to your own Mac to answer. Nothing is recorded or stored on this phone."
+          "microphonePermission": "Alfred uses the microphone for voice conversation, including while the phone is locked in continuous mode. Audio is sent to your Mac to answer — nothing is recorded or stored on this phone."
         }
       ],
       [
@@ -72,6 +73,13 @@
           "isAccessMediaLocationEnabled": false
         }
       ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Alfred uses the microphone for voice conversation and live meeting notes. Audio is sent to your Mac.",
+          "speechRecognitionPermission": "Alfred transcribes a live note on this phone so it can hear when you address him during a meeting. The recording itself is saved on your Mac."
+        }
+      ],
       "expo-notifications",
       [
         "@livekit/react-native-expo-plugin",
@@ -84,7 +92,7 @@
       [
         "@config-plugins/react-native-webrtc",
         {
-          "microphonePermission": "Alfred listens only while you're speaking to it, and sends what you say to your own Mac to answer. Nothing is recorded or stored on this phone."
+          "microphonePermission": "Alfred uses the microphone for voice conversation, including while the phone is locked in continuous mode. Audio is sent to your Mac to answer — nothing is recorded or stored on this phone."
         }
       ]
     ],

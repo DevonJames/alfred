@@ -1,5 +1,7 @@
 import {
+  chatModelById,
   createId,
+  resolveChatModelId,
   CALCULATE_TOOL,
   CONTROL_STUDIO_LIGHTS_TOOL,
   DELEGATE_TASK_TOOL,
@@ -8,7 +10,12 @@ import {
   GET_EARTHQUAKES_TOOL,
   GET_EXCHANGE_RATE_TOOL,
   GET_FITNESS_FOCUS_TOOL,
+  GET_FITNESS_MEAL_TOOL,
+  GET_FITNESS_MEDICINE_TOOL,
   GET_FITNESS_PLAN_TOOL,
+  GET_FITNESS_WORKOUT_TOOL,
+  GET_FINANCE_FOCUS_TOOL,
+  GET_FINANCE_PLAN_TOOL,
   LOG_MEDICINE_TOOL,
   GET_HACKER_NEWS_TOOL,
   GET_METALS_PRICE_TOOL,
@@ -36,6 +43,8 @@ import {
   type VadSignal,
 } from "@alfred/contracts";
 import type { Clock } from "./clock.js";
+import { selectLlmProviderIds } from "./inference-policy.js";
+import { clipMeetingContext, meetingAsideBlock } from "./meeting-context.js";
 import type { EventLedger } from "./event-ledger.js";
 import { StickyFailoverController } from "./failover.js";
 import type { BackchannelClassifier, InterruptionArbiter } from "./interruption.js";
@@ -74,6 +83,7 @@ import {
 } from "./echo-filter.js";
 import { revealMarkdownBySpeechProgress, stripMarkdownForSpeech } from "./speech-text.js";
 import { SelfVoiceGate } from "./self-voice.js";
+import { isChatUtterance } from "./lookup-gate.js";
 import { looksLikeDocsIngestTask } from "./docs-ingest-intent.js";
 import { looksLikeXIngestTask } from "./x-ingest-intent.js";
 import { looksLikeStudioLightsTask, parseStudioLightIntent } from "./studio-lights-intent.js";
@@ -87,6 +97,19 @@ import { looksLikeMarketsTask, parseMarketsIntent } from "./markets-intent.js";
 import { applyConversationalTool } from "./conversational-tools.js";
 import { looksLikeTimeTask, parseTimeIntent } from "./time-intent.js";
 import { looksLikeSituationalTask, parseSituationalIntent } from "./situational-intent.js";
+import {
+  buildNvcDebriefInstructions,
+  buildNvcLiveHelpInstructions,
+  buildNvcOpeningInstructions,
+  buildNvcPracticeInstructions,
+  nvcHeardIsHelpEcho,
+  buildRubricFromToolArgs,
+  normalizeNvcConfig,
+  parseNvcVoiceCommand,
+  SUBMIT_NVC_FEEDBACK_TOOL,
+  type NvcPracticeState,
+  type NvcRubricDisplay,
+} from "./nvc-practice.js";
 
 /** Structural port for Daily Briefing (implemented by @alfred/briefing). */
 export type BriefingVoiceDecision =
@@ -116,6 +139,8 @@ export interface VoiceSessionDeps {
   personaContext?: PersonaContext;
   /** Optional Stage-1 daily briefing offer + play. */
   briefing?: BriefingVoicePort;
+  /** When false, this room does not get the daily briefing or headlines. */
+  briefingAllowed?: () => boolean;
   /** Optional due-reminder complete/dismiss/snooze from conversation. */
   reminders?: ReminderPort;
   /** Optional structured Entity/Assertion writes from conversation. */
@@ -137,6 +162,14 @@ export interface VoiceSessionDeps {
   /** Today's FitnessAlly plan and the on-screen recipe or workout card. */
   fitness?: {
     planSpeech(): Promise<string>;
+    workoutSpeech(): Promise<string>;
+    mealSpeech(meal: "breakfast" | "lunch" | "dinner" | "snack"): Promise<string>;
+    medicineSpeech(): Promise<string>;
+    focusSpeech(): Promise<string>;
+  };
+  /** Today's Helmsman plan and the on-screen charge, account, debt, budget, or payoff. */
+  finance?: {
+    planSpeech(): Promise<string>;
     focusSpeech(): Promise<string>;
   };
   /** Today's medicine checklist. */
@@ -145,14 +178,23 @@ export interface VoiceSessionDeps {
   };
   /** Extra system text for this turn (FitnessAlly focus when that client owns the room). */
   fitnessContext?: () => Promise<string | undefined>;
+  /** Extra system text when Helmsman owns the room. */
+  financeContext?: () => Promise<string | undefined>;
   /** Optional Alexandria archive. Set only when ALFRED_ARCHIVE_URL is configured. */
   archive?: ArchivePort;
+  /** Persist NVC practice rubric + markdown into long-term memory. */
+  saveNvcFeedback?: (rubric: NvcRubricDisplay) => Promise<{ filename: string; markdown: string }>;
   backchannelClassifier?: BackchannelClassifier;
   interruptionArbiter?: InterruptionArbiter;
   /** Injected streaming STT for tests; otherwise opened from registry. */
   sttSessionFactory?: () => Promise<StreamingSTTSession>;
   ttsSessionFactory?: () => Promise<MultiContextTTSSession>;
 }
+
+/** Re-open Flux only while mic audio is this recent. Idle sockets are closed by Deepgram. */
+const STT_IDLE_MS = 8_000;
+/** About one second of 20 ms frames, flushed when the socket opens. */
+const STT_PENDING_FRAMES = 50;
 
 /**
  * Event-driven voice turn path. Flux/LiveKit emit evidence; this owns policy.
@@ -164,6 +206,12 @@ export class VoiceSessionController {
   private readonly interruptionArbiter: InterruptionArbiter;
 
   private sttSession?: StreamingSTTSession;
+  private sttOpenFailures = 0;
+  private sttStreamFailures = 0;
+  /** Last inbound mic frame. Flux is not opened until this is set. */
+  private lastMicFrameAt = 0;
+  private sttIdleHoldLogged = false;
+  private readonly pendingMicFrames: AudioFrame[] = [];
   private ttsSession?: MultiContextTTSSession;
   private llmFailover?: StickyFailoverController;
   private sttFailover?: StickyFailoverController;
@@ -177,8 +225,19 @@ export class VoiceSessionController {
   private dictating = false;
   /** Client muted mic — drop inbound audio and ignore STT commits. */
   private micMuted = false;
+  /** Chat-catalog model id for typed / cascade turns. */
+  private chatModelId?: string;
+  /** Bottom-bar memory scope. Global until the client picks a project or None. */
+  private memoryScope: { projectId?: string; mode?: "global" | "none" } = { mode: "global" };
   /** Whether the in-flight / pending user turn should be spoken. */
   private pendingUserSpeak?: boolean;
+  /** Rough meeting transcript for a live-note aside. Cleared when the session ends. */
+  private meetingAsideContext?: string;
+  /** Active Nonviolent Communication practice scene. */
+  private nvcPractice: NvcPracticeState | null = null;
+  private nvcPhase: "scene" | "debrief" = "scene";
+  /** Last completed line heard during NVC Live. Help speaks a response to this. */
+  private lastNvcHeard = "";
   private pendingUserSource?: "stt.end_of_turn" | "text";
   private lastCaptionRevealMs = 0;
   private pendingCaptionReveal?: string;
@@ -292,7 +351,11 @@ export class VoiceSessionController {
     await this.llmFailover?.selectInitial();
     await this.sttFailover?.selectInitial();
 
-    this.sttSession = await this.openSttSession();
+    // Tests inject a session. Production waits for mic audio so an idle Flux
+    // socket is not opened, rejected, and reopened in a loop.
+    if (this.deps.sttSessionFactory) {
+      this.sttSession = await this.openSttSession();
+    }
 
     this.ttsSession = this.deps.ttsSessionFactory
       ? await this.deps.ttsSessionFactory()
@@ -329,10 +392,11 @@ export class VoiceSessionController {
     await this.onSttEvent(event);
   }
 
-  /** Client typed send (or test helper): same session, captions only — never TTS. */
-  async handleUserText(text: string): Promise<void> {
+  /** Client typed send. Spoken when `speak` is set (live-note aside); otherwise captions only. */
+  async handleUserText(text: string, speak = false, context?: string): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
+    if (context?.trim()) this.meetingAsideContext = clipMeetingContext(context);
 
     this.provisionalAbort?.abort({ reason: "superseded_generation" });
     this.provisionalResponseId = undefined;
@@ -342,7 +406,7 @@ export class VoiceSessionController {
 
     if (this.turnInFlight) {
       this.pendingUserText = trimmed;
-      this.pendingUserSpeak = false;
+      this.pendingUserSpeak = speak;
       this.pendingUserSource = "text";
       return;
     }
@@ -353,13 +417,13 @@ export class VoiceSessionController {
     this.bargeInListening = false;
     this.bargeInDraft = undefined;
     try {
-      await this.runCommittedTurn(trimmed, { source: "text", speak: false });
+      await this.runCommittedTurn(trimmed, { source: "text", speak });
     } catch (err) {
       console.error("[voice] runCommittedTurn (text) failed:", err);
     }
   }
 
-  /** Client layout / dictate / text / stop / mute commands from the media port. */
+  /** Client layout / dictate / text / stop / mute / nvc commands from the media port. */
   handleUiCommand(command: UiCommand): void {
     if (command.type === "layout") {
       this.uiLayout = command.layout;
@@ -383,7 +447,115 @@ export class VoiceSessionController {
       void this.handleClientStop();
       return;
     }
-    void this.handleUserText(command.text);
+    if (command.type === "model") {
+      this.chatModelId = resolveChatModelId(command.modelId);
+      return;
+    }
+    if (command.type === "memory-scope") {
+      this.memoryScope = command.memoryScope?.projectId
+        ? { projectId: command.memoryScope.projectId }
+        : { mode: command.memoryScope?.mode === "none" ? "none" : "global" };
+      return;
+    }
+    if (command.type === "nvc") {
+      void this.handleNvcCommand(command).catch((err) =>
+        console.error("[voice] NVC command failed:", err),
+      );
+      return;
+    }
+    if (command.modelId) this.chatModelId = resolveChatModelId(command.modelId);
+    if (command.memoryScope) {
+      this.memoryScope = command.memoryScope.projectId
+        ? { projectId: command.memoryScope.projectId }
+        : { mode: command.memoryScope.mode === "none" ? "none" : "global" };
+    }
+    void this.handleUserText(command.text, command.speak === true, command.context);
+  }
+
+  private isNvcLive(): boolean {
+    return Boolean(this.nvcPractice?.active && this.nvcPractice.mode === "live");
+  }
+
+  private async handleNvcCommand(command: Extract<UiCommand, { type: "nvc" }>): Promise<void> {
+    if (command.action === "help") {
+      if (!this.isNvcLive()) return;
+      const heard = (command.topic?.trim() || this.lastNvcHeard).trim();
+      await this.stopAssistantPlayback("nvc_help");
+      this.provisionalAbort?.abort({ reason: "superseded_generation" });
+      this.turnInFlight = false;
+      if (!heard) {
+        await this.speakNvcLine("I haven't caught a line yet.");
+        return;
+      }
+      await this.runCommittedTurn(buildNvcLiveHelpInstructions(heard), {
+        source: "text",
+        speak: true,
+        skipNvcIntent: true,
+      });
+      return;
+    }
+
+    if (command.action === "end") {
+      if (this.nvcPractice?.mode === "live") {
+        this.nvcPractice = null;
+        this.nvcPhase = "scene";
+        this.lastNvcHeard = "";
+        await this.stopAssistantPlayback("nvc_live_end");
+        return;
+      }
+      if (!this.nvcPractice?.active) {
+        await this.speakNvcLine(
+          "No NVC practice is running. Say start NVC practice whenever you want to begin.",
+        );
+        return;
+      }
+      this.nvcPhase = "debrief";
+      await this.runCommittedTurn(
+        "End NVC practice now. Call submit_nvc_feedback with honest scores, then give a short spoken debrief.",
+        { source: "text", speak: true, skipNvcIntent: true },
+      );
+      return;
+    }
+
+    const config = normalizeNvcConfig({
+      mode: command.mode ?? this.nvcPractice?.mode,
+      heat: command.heat ?? this.nvcPractice?.heat,
+      beginner: command.beginner ?? this.nvcPractice?.beginner,
+      topic: command.topic ?? this.nvcPractice?.topic ?? "",
+      topicSource: command.topicSource ?? this.nvcPractice?.topicSource,
+    });
+
+    if (command.action === "configure") {
+      this.nvcPractice = {
+        ...config,
+        active: Boolean(this.nvcPractice?.active),
+        startedAt: this.nvcPractice?.startedAt ?? new Date().toISOString(),
+      };
+      return;
+    }
+
+    this.nvcPractice = {
+      ...config,
+      active: true,
+      startedAt: new Date().toISOString(),
+    };
+    this.nvcPhase = "scene";
+    if (config.mode === "live") {
+      this.lastNvcHeard = "";
+      return;
+    }
+    const kick =
+      config.mode === "coach-demo"
+        ? "Start NVC coach-demo practice now. I will be argumentative; you model NVC."
+        : "Start NVC me-practice now. Open as the argumentative party at the chosen heat.";
+    await this.runCommittedTurn(kick, { source: "text", speak: true, skipNvcIntent: true });
+  }
+
+  private async speakNvcLine(text: string): Promise<void> {
+    const responseId = this.deps.responseLedger.beginResponse(this.deps.sessionId, createId("turn"));
+    await this.deps.responseLedger.commit(responseId, text);
+    this.activeResponseId = responseId;
+    await this.deliverAssistant(responseId, text, true);
   }
 
   /** Immediate silence from the UI — cut TTS, do not queue a barge-in ask. */
@@ -421,11 +593,15 @@ export class VoiceSessionController {
       this.sttFailover?.getState().orderedProviderIds ??
       this.deps.config.pipeline.sttPriority?.orderedProviderIds ??
       ["stt.deepgram.flux"];
-    const maxAttempts = ordered.length;
+    const active = this.sttFailover?.getActiveProviderId();
+    const start = active ? Math.max(0, ordered.indexOf(active)) : 0;
+    const sequence = start > 0 ? [...ordered.slice(start), ...ordered.slice(0, start)] : ordered;
     let lastError: unknown;
+    const tried = new Set<string>();
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const id = this.sttFailover?.getActiveProviderId() ?? ordered[attempt]!;
+    for (const id of sequence) {
+      if (tried.has(id)) continue;
+      tried.add(id);
       try {
         const stt = this.deps.providers.getStt(id);
         if (!stt.openSession) {
@@ -438,7 +614,7 @@ export class VoiceSessionController {
           sampleRate: 16_000,
         });
         await this.sttFailover?.recordSuccess(id);
-        if (attempt > 0 || id !== ordered[0]) {
+        if (id !== ordered[0]) {
           console.log(`[voice] STT active provider=${id}`);
         }
         return session;
@@ -447,9 +623,7 @@ export class VoiceSessionController {
         const failureClass = extractVoiceFailureClass(err);
         if (this.sttFailover) {
           const next = await this.sttFailover.recordFailure(id, failureClass);
-          console.warn(`[voice] STT provider=${id} failed (${failureClass}); active=${next}`);
-        } else {
-          break;
+          console.warn(`[voice] STT provider=${id} failed (${failureClass}); next=${next}`);
         }
       }
     }
@@ -555,8 +729,16 @@ export class VoiceSessionController {
       }
       return;
     }
+    this.lastMicFrameAt = this.deps.clock.now();
+    this.sttIdleHoldLogged = false;
     this.mark("last_user_audio_at");
-    await this.sttSession?.pushAudio(frame);
+    const session = this.sttSession;
+    if (!session) {
+      this.pendingMicFrames.push(frame);
+      if (this.pendingMicFrames.length > STT_PENDING_FRAMES) this.pendingMicFrames.shift();
+      return;
+    }
+    await session.pushAudio(frame);
   }
 
   /** Push user STT to the client HUD (partials throttled). */
@@ -675,40 +857,67 @@ export class VoiceSessionController {
   }
 
   private async consumeSttEvents(): Promise<void> {
-    // Deepgram (and other streaming STTs) close after idle / client disconnect.
-    // Keep reopening while the voice agent is still running so a second ENGAGE /
-    // Speak session is not silently deaf.
+    // Open Flux only while mic audio is arriving. An idle socket is closed by
+    // Deepgram; reopening it with no audio was a tight reconnect loop.
     while (this.running) {
       let session = this.sttSession;
       if (!session) {
+        if (!this.micIsLive()) {
+          await this.delay(200);
+          continue;
+        }
         try {
           session = await this.openSttSession();
+          const buffered = this.pendingMicFrames.splice(0);
           this.sttSession = session;
+          this.sttOpenFailures = 0;
+          this.sttStreamFailures = 0;
           console.log("[voice] STT session open");
+          for (const frame of buffered) void session.pushAudio(frame);
         } catch (err) {
-          console.error("[voice] STT open failed; retrying…", err);
-          await this.delay(500);
+          this.sttOpenFailures += 1;
+          const blocked =
+            err instanceof Error && /blocked before it could start/i.test(err.message);
+          const wait = blocked ? 60_000 : Math.min(10_000, 500 * this.sttOpenFailures);
+          if (this.sttOpenFailures === 1) {
+            console.error("[voice] STT open failed; retrying…", err);
+            if (blocked) {
+              await this.media.publishCaption({
+                type: "start",
+                text: "I can't hear you yet. Apple Speech is blocked, and local-only mode has cloud speech turned off. Allow cloud models in Intelligence Box, or allow Speech recognition for Alfred in System Settings.",
+              });
+            }
+          } else if (!blocked) {
+            console.warn(`[voice] STT still unavailable; retrying in ${wait}ms`);
+          }
+          await this.delay(wait);
           continue;
         }
       }
 
+      let streamError = false;
       try {
         for await (const event of session.events()) {
           if (!this.running) return;
           if (event.type === "error") {
-            const failureClass = event.failureClass ?? "unknown";
-            const activeId = this.sttFailover?.getActiveProviderId();
-            if (activeId && this.sttFailover) {
-              const next = await this.sttFailover.recordFailure(activeId, failureClass);
-              console.warn(
-                `[voice] STT stream error provider=${activeId} (${failureClass}); active=${next}`,
-              );
+            streamError = true;
+            if (this.micIsLive()) {
+              const failureClass = event.failureClass ?? "unknown";
+              const activeId = this.sttFailover?.getActiveProviderId();
+              if (activeId && this.sttFailover) {
+                const next = await this.sttFailover.recordFailure(activeId, failureClass);
+                console.warn(
+                  `[voice] STT stream error provider=${activeId} (${event.error ?? failureClass}); active=${next}`,
+                );
+              }
             }
             break;
           }
+          this.sttStreamFailures = 0;
           await this.onSttEvent(event);
         }
       } catch (err) {
+        streamError = true;
         if (this.running) {
           console.error("[voice] STT event loop error:", err);
           const activeId = this.sttFailover?.getActiveProviderId();
@@ -720,13 +929,30 @@ export class VoiceSessionController {
 
       if (!this.running) return;
 
-      console.warn("[voice] STT session ended; reconnecting…");
       if (this.sttSession === session) {
         await session.close().catch(() => undefined);
         this.sttSession = undefined;
       }
-      await this.delay(250);
+      if (!this.micIsLive()) {
+        if (!this.sttIdleHoldLogged) {
+          console.log("[voice] STT idle; holding until mic audio");
+          this.sttIdleHoldLogged = true;
+        }
+        this.sttStreamFailures = 0;
+        continue;
+      }
+      if (streamError) this.sttStreamFailures += 1;
+      else this.sttStreamFailures = 0;
+      const wait = streamError ? Math.min(10_000, 400 * this.sttStreamFailures) : 250;
+      console.warn(`[voice] STT session ended; reconnecting in ${wait}ms`);
+      await this.delay(wait);
     }
+  }
+
+  /** True while mic audio is recent enough to justify a paid STT socket. */
+  private micIsLive(): boolean {
+    if (this.deps.sttSessionFactory) return true;
+    return this.lastMicFrameAt > 0 && this.deps.clock.now() - this.lastMicFrameAt < STT_IDLE_MS;
   }
 
   private delay(ms: number): Promise<void> {
@@ -823,6 +1049,12 @@ export class VoiceSessionController {
       case "eager_end_of_turn":
         this.mark("eager_eot_at");
         this.partialText = event.text ?? this.partialText;
+        if (this.isNvcLive()) {
+          if (this.partialText.trim() && !this.shouldIgnoreAsEcho(this.partialText)) {
+            await this.publishUserTranscriptUi(this.partialText, "partial");
+          }
+          break;
+        }
         if (this.turnInFlight) {
           // Generating or speaking — don't start a second provisional reply.
           if (this.shouldAcceptBusyTurn(this.partialText)) {
@@ -968,7 +1200,8 @@ export class VoiceSessionController {
         text,
         profileId: this.deps.profileId,
         sessionId: this.deps.sessionId,
-        limit: 8,
+        limit: 10,
+        memoryScope: this.memoryScope,
       }),
       this.loadDueReminders(),
       this.turnContext(),
@@ -1058,6 +1291,17 @@ export class VoiceSessionController {
     text: string,
     opts?: { /** Drain a queued barge-in after the prior turn ends. */ force?: boolean },
   ): Promise<void> {
+    if (this.isNvcLive()) {
+      const heard = text.trim();
+      if (!heard || this.shouldIgnoreAsEcho(heard) || nvcHeardIsHelpEcho(heard, this.lastAssistantSpeech)) {
+        return;
+      }
+      this.lastNvcHeard = heard;
+      await this.publishUserTranscriptUi(heard, "final");
+      console.log(`[voice] NVC live heard: "${heard.slice(0, 160)}"`);
+      return;
+    }
+
     // While a turn is actively generating/speaking: queue real follow-ups, drop echo.
     if (!opts?.force && (this.turnInFlight || this.isSpeaking)) {
       if (!this.shouldAcceptBusyTurn(text) && !this.bargeInListening) {
@@ -1113,7 +1357,7 @@ export class VoiceSessionController {
 
   private async runCommittedTurn(
     text: string,
-    opts?: { source?: "stt.end_of_turn" | "text"; speak?: boolean },
+    opts?: { source?: "stt.end_of_turn" | "text"; speak?: boolean; skipNvcIntent?: boolean },
   ): Promise<void> {
     const source = opts?.source ?? "stt.end_of_turn";
     const speak = opts?.speak ?? true;
@@ -1133,7 +1377,7 @@ export class VoiceSessionController {
         turnId,
         role: "user",
         text,
-        metadata: {},
+        metadata: { memoryScope: this.memoryScope },
       })
       .catch((err) => console.error("[voice] commitTurn (user) failed:", err));
     void this.deps.conversationHistory
@@ -1145,9 +1389,31 @@ export class VoiceSessionController {
       .catch((err) => console.error("[voice] conversationHistory (user) failed:", err));
     this.pushRecentTurn("user", text);
 
+    // Chat/writing turns skip lookup short-circuits (weather, news, briefing, lights).
+    const chatOnly = isChatUtterance(text);
+
+    const nvcIntent = !chatOnly && !opts?.skipNvcIntent ? parseNvcVoiceCommand(text) : null;
+    if (nvcIntent) {
+      await this.handleNvcCommand(
+        nvcIntent.action === "end"
+          ? { type: "nvc", action: "end" }
+          : {
+              type: "nvc",
+              action: "start",
+              mode: nvcIntent.config.mode,
+              heat: nvcIntent.config.heat,
+              beginner: nvcIntent.config.beginner,
+              topic: nvcIntent.config.topic,
+              topicSource: nvcIntent.config.topicSource,
+            },
+      );
+      // handleNvcCommand already ran the kick/debrief turn when needed.
+      return;
+    }
+
     // Briefing + memory in parallel — both were sequential on the hot path.
     const [briefingDecision, memory] = await Promise.all([
-      this.deps.briefing
+      this.deps.briefing && !chatOnly && this.deps.briefingAllowed?.() !== false
         ? this.deps.briefing.handleUserTurn(text).catch((err) => {
             console.error("[voice] briefing handleUserTurn failed:", err);
             return undefined;
@@ -1157,7 +1423,8 @@ export class VoiceSessionController {
         text,
         profileId: this.deps.profileId,
         sessionId: this.deps.sessionId,
-        limit: 8,
+        limit: 10,
+        memoryScope: this.memoryScope,
       }),
     ]);
 
@@ -1215,7 +1482,7 @@ export class VoiceSessionController {
       return;
     }
 
-    if (this.deps.lights) {
+    if (!chatOnly && this.deps.lights) {
       const lightsCommand = parseStudioLightIntent(text);
       if (lightsCommand) {
         try {
@@ -1251,7 +1518,7 @@ export class VoiceSessionController {
       }
     }
 
-    if (this.deps.currentTime) {
+    if (!chatOnly && this.deps.currentTime) {
       const timeIntent = parseTimeIntent(text);
       if (timeIntent) {
         await this.speakLookupResult(turnId, speak, "time", () =>
@@ -1261,7 +1528,7 @@ export class VoiceSessionController {
       }
     }
 
-    if (this.deps.situational && looksLikeSituationalTask(text)) {
+    if (!chatOnly && this.deps.situational && looksLikeSituationalTask(text)) {
       const intent = parseSituationalIntent(text);
       if (intent) {
         await this.speakLookupResult(turnId, speak, intent.tool, async () => {
@@ -1287,7 +1554,7 @@ export class VoiceSessionController {
       }
     }
 
-    if (this.deps.weather) {
+    if (!chatOnly && this.deps.weather) {
       const weatherIntent = parseWeatherIntent(text);
       if (weatherIntent) {
         try {
@@ -1331,7 +1598,7 @@ export class VoiceSessionController {
       }
     }
 
-    if (this.deps.news) {
+    if (!chatOnly && this.deps.news) {
       const newsIntent = parseNewsIntent(text);
       const titles = this.lastNewsHeadlines.map((headline) => headline.title);
       const follow = resolveNewsFollowUp(text, titles);
@@ -1385,7 +1652,7 @@ export class VoiceSessionController {
       }
     }
 
-    if (this.deps.markets) {
+    if (!chatOnly && this.deps.markets) {
       const marketsIntent = parseMarketsIntent(text);
       if (marketsIntent) {
         try {
@@ -1424,7 +1691,7 @@ export class VoiceSessionController {
       }
     }
 
-    if (looksLikeDocsIngestTask(text)) {
+    if (!chatOnly && looksLikeDocsIngestTask(text)) {
       try {
         this.provisionalAbort?.abort({ reason: "docs_ingest_short_circuit" });
         const responseId = this.deps.responseLedger.beginResponse(this.deps.sessionId, turnId);
@@ -1468,7 +1735,7 @@ export class VoiceSessionController {
       return;
     }
 
-    if (looksLikeXIngestTask(text)) {
+    if (!chatOnly && looksLikeXIngestTask(text)) {
       try {
         this.provisionalAbort?.abort({ reason: "x_ingest_short_circuit" });
         const responseId = this.deps.responseLedger.beginResponse(this.deps.sessionId, turnId);
@@ -1786,7 +2053,10 @@ export class VoiceSessionController {
       );
     }
     if (this.deps.lights) caps.push("control_studio_lights");
-    if (this.deps.fitness) caps.push("get_fitness_plan", "get_fitness_focus");
+    if (this.deps.fitness) {
+      caps.push("get_fitness_plan", "get_fitness_workout", "get_fitness_meal", "get_fitness_medicine", "get_fitness_focus");
+    }
+    if (this.deps.finance) caps.push("get_finance_plan", "get_finance_focus");
     if (this.deps.medicine) caps.push("log_medicine");
     if (this.deps.archive) {
       caps.push("search_archive", "open_archive_record", "archive_neighbors", "ask_archive");
@@ -1795,11 +2065,29 @@ export class VoiceSessionController {
   }
 
   private async turnContext(): Promise<string | undefined> {
-    const [lights, fitness] = await Promise.all([
+    const [lights, fitness, finance] = await Promise.all([
       this.studioLightsHint(),
       this.deps.fitnessContext?.() ?? Promise.resolve(undefined),
+      this.deps.financeContext?.() ?? Promise.resolve(undefined),
     ]);
-    const text = [lights, fitness].map((part) => part?.trim()).filter(Boolean).join("\n\n");
+    const meeting = this.meetingAsideContext ? meetingAsideBlock(this.meetingAsideContext) : "";
+    const nvc = this.nvcPractice?.active
+      ? this.nvcPractice.mode === "live"
+        ? buildNvcLiveHelpInstructions(this.lastNvcHeard)
+        : this.nvcPhase === "debrief"
+        ? [
+            buildNvcPracticeInstructions(this.nvcPractice),
+            buildNvcDebriefInstructions(this.nvcPractice),
+          ].join("\n\n")
+        : [
+            buildNvcPracticeInstructions(this.nvcPractice),
+            buildNvcOpeningInstructions(this.nvcPractice),
+          ].join("\n\n")
+      : "";
+    const text = [lights, fitness, finance, meeting, nvc]
+      .map((part) => part?.trim())
+      .filter(Boolean)
+      .join("\n\n");
     return text || undefined;
   }
 
@@ -1840,7 +2128,7 @@ export class VoiceSessionController {
       name: string;
       description: string;
       parameters: Record<string, unknown>;
-    }> = [DELEGATE_TASK_TOOL, CALCULATE_TOOL];
+    }> = [DELEGATE_TASK_TOOL, CALCULATE_TOOL, SUBMIT_NVC_FEEDBACK_TOOL];
     if (this.deps.reminders) tools.push(UPDATE_REMINDER_TOOL);
     if (this.deps.structuredMemory) tools.push(REMEMBER_MEMORY_TOOL);
     if (this.deps.weather) tools.push(GET_WEATHER_FORECAST_TOOL);
@@ -1864,7 +2152,14 @@ export class VoiceSessionController {
     if (this.deps.lights) tools.push(CONTROL_STUDIO_LIGHTS_TOOL);
     if (this.deps.fitness) {
       tools.push(GET_FITNESS_PLAN_TOOL);
+      tools.push(GET_FITNESS_WORKOUT_TOOL);
+      tools.push(GET_FITNESS_MEAL_TOOL);
+      tools.push(GET_FITNESS_MEDICINE_TOOL);
       tools.push(GET_FITNESS_FOCUS_TOOL);
+    }
+    if (this.deps.finance) {
+      tools.push(GET_FINANCE_PLAN_TOOL);
+      tools.push(GET_FINANCE_FOCUS_TOOL);
     }
     if (this.deps.medicine) tools.push(LOG_MEDICINE_TOOL);
     if (this.deps.archive) {
@@ -1939,6 +2234,13 @@ export class VoiceSessionController {
       if (opts?.streamCaptions) await this.publishCaptionReveal(out, true);
       return out;
     }
+    if (toolCall?.toolName === "submit_nvc_feedback") {
+      const ack = await this.applySubmitNvcFeedback(toolCall.toolArgs ?? {});
+      const spoken = text.trim();
+      const out = spoken || ack;
+      if (opts?.streamCaptions) await this.publishCaptionReveal(out, true);
+      return out;
+    }
     if (toolCall?.toolName === "remember_memory" && this.deps.structuredMemory) {
       const ack = await this.applyRememberMemory(toolCall.toolArgs ?? {});
       const spoken = text.trim();
@@ -1981,8 +2283,35 @@ export class VoiceSessionController {
       if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
       return speech;
     }
+    if (toolCall?.toolName === "get_fitness_workout" && this.deps.fitness) {
+      const speech = await this.deps.fitness.workoutSpeech();
+      if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
+      return speech;
+    }
+    if (toolCall?.toolName === "get_fitness_meal" && this.deps.fitness) {
+      const meal = String(toolCall.toolArgs?.meal ?? "lunch");
+      const kind = meal === "breakfast" || meal === "dinner" || meal === "snack" ? meal : "lunch";
+      const speech = await this.deps.fitness.mealSpeech(kind);
+      if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
+      return speech;
+    }
+    if (toolCall?.toolName === "get_fitness_medicine" && this.deps.fitness) {
+      const speech = await this.deps.fitness.medicineSpeech();
+      if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
+      return speech;
+    }
     if (toolCall?.toolName === "get_fitness_focus" && this.deps.fitness) {
       const speech = await this.deps.fitness.focusSpeech();
+      if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
+      return speech;
+    }
+    if (toolCall?.toolName === "get_finance_plan" && this.deps.finance) {
+      const speech = await this.deps.finance.planSpeech();
+      if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
+      return speech;
+    }
+    if (toolCall?.toolName === "get_finance_focus" && this.deps.finance) {
+      const speech = await this.deps.finance.focusSpeech();
       if (opts?.streamCaptions) await this.publishCaptionReveal(speech, true);
       return speech;
     }
@@ -2039,15 +2368,18 @@ export class VoiceSessionController {
     toolCall?: { toolName?: string; toolArgs?: Record<string, unknown> };
   }> {
     await this.llmFailover?.maybeRestorePrimary();
-    const ordered =
+    const baseOrdered =
       this.llmFailover?.getState().orderedProviderIds ??
       this.deps.config.pipeline.llmPriority?.orderedProviderIds ??
       ["llm.openai.terra"];
+    const preferredId = chatModelById(this.chatModelId)?.llmProviderId;
+    const ordered = selectLlmProviderIds(baseOrdered, preferredId);
     const maxAttempts = ordered.length;
     let lastError: unknown;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const llmId = this.llmFailover?.getActiveProviderId() ?? ordered[attempt]!;
+      const llmId = ordered[attempt] ?? this.llmFailover?.getActiveProviderId();
+      if (!llmId) break;
       try {
         const llm = this.deps.providers.getLlm(llmId);
         let text = "";
@@ -2058,6 +2390,7 @@ export class VoiceSessionController {
           signal: opts.signal,
           modelPreset: "conversational",
           reasoningEffort: "none",
+          model: this.chatModelId,
           tools: opts.tools,
         })) {
           if (opts.signal?.aborted) {
@@ -2255,6 +2588,59 @@ export class VoiceSessionController {
     }
   }
 
+  private async applySubmitNvcFeedback(args: Record<string, unknown>): Promise<string> {
+    const active = this.nvcPractice;
+    if (active?.mode === "live") {
+      return "NVC Live does not score. Stay quiet unless Devon taps Help.";
+    }
+    const mode = active?.mode ?? "me-practice";
+    const heat = active?.heat ?? "mild";
+    const topic =
+      (typeof args.topic === "string" && args.topic.trim()) || active?.topic || "session";
+    const num = (key: string, fallback = 3) => {
+      const raw = args[key];
+      return typeof raw === "number" && Number.isFinite(raw) ? raw : fallback;
+    };
+    const str = (key: string) => (typeof args[key] === "string" ? String(args[key]).trim() : "");
+    const rubric = buildRubricFromToolArgs({
+      mode,
+      heat,
+      topic,
+      overall: num("overall"),
+      summary: str("summary") || "Practice complete.",
+      observation: num("observation"),
+      observationNote: str("observationNote") || "—",
+      feeling: num("feeling"),
+      feelingNote: str("feelingNote") || "—",
+      need: num("need"),
+      needNote: str("needNote") || "—",
+      request: num("request"),
+      requestNote: str("requestNote") || "—",
+      empathy: num("empathy"),
+      empathyNote: str("empathyNote") || "—",
+      jackalAwareness: num("jackalAwareness"),
+      jackalAwarenessNote: str("jackalAwarenessNote") || "—",
+      coachNotes: str("coachNotes") || undefined,
+    });
+    try {
+      const saved = this.deps.saveNvcFeedback
+        ? await this.deps.saveNvcFeedback(rubric)
+        : { filename: "unsaved.md", markdown: rubric.markdown };
+      await this.media.publishCaption({
+        type: "start",
+        text: rubric.summary,
+        layout: "nvc-rubric",
+        display: { ...rubric, markdown: saved.markdown },
+      });
+      this.nvcPractice = null;
+      this.nvcPhase = "scene";
+      return `Saved NVC feedback as ${saved.filename}. Speak a short debrief; the rubric is on screen.`;
+    } catch (err) {
+      console.error("[voice] submit_nvc_feedback failed:", err);
+      return "Could not save NVC feedback. Still speak a short honest debrief.";
+    }
+  }
+
   private async applyRememberMemory(args: Record<string, unknown>): Promise<string> {
     const port = this.deps.structuredMemory;
     if (!port) return "I couldn't store that memory right now.";
@@ -2371,7 +2757,7 @@ export class VoiceSessionController {
       if (source === "text") {
         this.turnInFlight = true;
         this.lastUserTurn = pending;
-        void this.runCommittedTurn(pending, { source: "text", speak: false }).catch((err) => {
+        void this.runCommittedTurn(pending, { source: "text", speak: pendingSpeak === true }).catch((err) => {
           console.error("[voice] runCommittedTurn (text drain) failed:", err);
         });
         return;

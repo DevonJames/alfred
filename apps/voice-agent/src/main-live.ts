@@ -13,6 +13,8 @@
  *
  * Do not run pnpm voice and pnpm voice:live against the same room at once.
  */
+import { isEchoTranscript, isLocalOnly } from "@alfred/core";
+import { GptLiveSelfVoice } from "./live/self-voice-input.js";
 import { config as loadEnv } from "dotenv";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,24 +35,47 @@ import {
 } from "@livekit/rtc-node";
 import * as openai from "@livekit/agents-plugin-openai";
 import { formatNewsForDisplay } from "@alfred/briefing";
+import {
+  buildNvcDebriefInstructions,
+  buildNvcLiveHelpInstructions,
+  buildNvcLiveListenInstructions,
+  buildNvcOpeningInstructions,
+  buildNvcPracticeInstructions,
+  nvcHeardIsHelpEcho,
+  clipMeetingContext,
+  meetingAsideBlock,
+  normalizeNvcConfig,
+  parseNvcVoiceCommand,
+  type NvcPracticeState,
+  type UiCommand,
+} from "@alfred/core";
 import { createAlfredBrain } from "./brain.js";
 import { handleLiveControlPayload } from "./live/control.js";
 import { buildLiveBackendInstructions, buildLiveVoiceInstructions } from "./live/instructions.js";
+import { isCompanionVoiceIdentity } from "./companion-voice.js";
+import { readVoicePrelude } from "./voice-prelude.js";
+import { chunkAppend, clipAppend } from "./live/append-clip.js";
+import { DeepResearch } from "./live/deep-research.js";
 import { resolveGptLiveVoice } from "./live/gpt-live-voice.js";
 import { createAlfredLiveTools } from "./live/tools.js";
 import { createRoomUiTranscriptPublisher } from "./live/ui-transcripts.js";
 import { appendConversationTurn, setConversationHistoryStack } from "./conversation-history.js";
+import { quietLiveKitSpeechLogs } from "./live/quiet-livekit-logs.js";
 
+quietLiveKitSpeechLogs();
 loadEnv({ path: resolve(process.cwd(), "../../.env") });
 loadEnv();
+if (isLocalOnly()) {
+  console.error(
+    "[voice:live] Local-only mode is on. GPT-Live is a cloud model, so this worker will not start. Use Talk with the cascade voice worker instead.",
+  );
+  process.exit(1);
+}
 setConversationHistoryStack("live");
 
 export const LIVE_AGENT_NAME = process.env.LIVEKIT_AGENT_NAME?.trim() || "alfred-live";
 const LIVE_IDENTITY = process.env.LIVEKIT_IDENTITY?.trim() || "alfred-agent";
 const BACKEND_MODEL = process.env.ALFRED_GPT_LIVE_BACKEND_MODEL?.trim() || "gpt-5.6-luna";
-
-/** GPT-Live caps each appendThinking/appendCommentary at 500 tokens. */
-const MAX_APPEND_CHARS = 1_800;
 
 function isPhoneIdentity(identity: string): boolean {
   return identity.startsWith("alfred-ios");
@@ -284,11 +309,6 @@ function watchRobotPhone(
   });
 }
 
-function clipAppend(text: string): string {
-  if (text.length <= MAX_APPEND_CHARS) return text;
-  return `${text.slice(0, MAX_APPEND_CHARS - 24)}\n…[truncated]`;
-}
-
 export default defineAgent({
   entry: async (ctx: JobContext) => {
     const missing = [
@@ -302,18 +322,42 @@ export default defineAgent({
     }
 
     const brain = await createAlfredBrain();
+    const roomName = ctx.room.name || ctx.job.room?.name || "";
+    const prelude = roomName ? await readVoicePrelude(roomName) : null;
     const ui = createRoomUiTranscriptPublisher(() => ctx.room);
+    const sessionPolicy = { companion: false };
+    let nvcPractice: NvcPracticeState | null = null;
+    let lastNvcHeard = "";
+    let lastNvcHelpSpoken = "";
+    /** True while the Help line should be allowed to finish. */
+    let nvcLiveHelping = false;
+    let restoreVoiceInstructions: (() => Promise<void>) | undefined;
     const tools = createAlfredLiveTools(brain, {
+      sessionPolicy,
       publishExpression: (event) => ui.publishExpression(event),
+      onActivity: (event) => ui.publishActivity(event.text, event.memory),
       showStructuredCaption: (speech, display) => {
         ui.beginCaption(speech, { layout: "briefing", display });
+      },
+      getNvcPractice: () =>
+        nvcPractice?.active
+          ? { mode: nvcPractice.mode, heat: nvcPractice.heat, topic: nvcPractice.topic }
+          : null,
+      clearNvcPractice: () => {
+        nvcPractice = null;
+        void restoreVoiceInstructions?.().catch((err) =>
+          console.warn("[voice:live] restore voice instructions after NVC failed:", err),
+        );
+      },
+      showNvcRubric: (speech, display) => {
+        ui.beginCaption(speech, { layout: "nvc-rubric", display });
       },
     });
     const liveVoice = await resolveGptLiveVoice();
     const voiceLabel =
       typeof liveVoice.voice === "string" ? liveVoice.voice : liveVoice.voice.id;
     const voiceInstructions = [
-      await buildLiveVoiceInstructions(brain),
+      await buildLiveVoiceInstructions(brain, { prelude }),
       liveVoice.instruction ? `Speak in this voice: ${liveVoice.instruction}` : "",
     ]
       .filter(Boolean)
@@ -342,14 +386,33 @@ export default defineAgent({
     const session = new voice.AgentSession({
       llm: model,
     });
+    const selfVoice = new GptLiveSelfVoice();
 
     /** Accumulated assistant transcript for the current speaking turn (GPT-Live deltas). */
     let assistantAcc = "";
+    /** Last full reply, kept through the post-speech echo window. */
+    let lastAssistantSpeech = "";
+    let lastAcceptedUser = "";
+    let echoGuardUntil = 0;
+
+    const heardOwnVoice = (text: string): boolean => {
+      const inWindow = assistantAcc.length > 0 || Date.now() < echoGuardUntil;
+      if (!inWindow) return false;
+      return isEchoTranscript({
+        heard: text,
+        assistantSpeech: assistantAcc || lastAssistantSpeech,
+        userTurn: lastAcceptedUser,
+        aggressiveShort: true,
+      });
+    };
 
     const agent = voice.Agent.create({
       instructions: voiceInstructions,
       tools,
       async onEnter(agentCtx) {
+        restoreVoiceInstructions = async () => {
+          await agent.updateInstructions(voiceInstructions);
+        };
         try {
           const duplex = agentCtx.agent.duplexSession as openai.realtime.GPTLiveSession;
           // Live assistant captions from GPT-Live output transcript deltas — never await.
@@ -411,15 +474,6 @@ export default defineAgent({
       }
     });
 
-    session.on(voice.AgentSessionEventTypes.AgentStateChanged, (ev) => {
-      if (closed) return;
-      if (ev.oldState === "speaking" && ev.newState !== "speaking") {
-        ui.endCaption(ev.newState === "listening" ? "complete" : "interrupted");
-        assistantAcc = "";
-        ui.resetAssistant();
-      }
-    });
-
     const duplexSession = (): openai.realtime.GPTLiveSession | undefined => {
       try {
         return agent.duplexSession as openai.realtime.GPTLiveSession;
@@ -428,9 +482,56 @@ export default defineAgent({
       }
     };
 
+    const research = new DeepResearch({
+      bridge: {
+        appendThinking: (text) => {
+          for (const part of chunkAppend(text)) duplexSession()?.appendThinking(part);
+        },
+        appendCommentary: (text) => {
+          for (const part of chunkAppend(text)) duplexSession()?.appendCommentary(part);
+        },
+        speakNow: (instructions) => {
+          try {
+            session.generateReply({ instructions, inputModality: "text" });
+          } catch (err) {
+            console.warn("[voice:live] research offer failed:", err);
+          }
+        },
+        setResearching: (active) => ui.publishResearch(active),
+      },
+    });
+
+    session.on(voice.AgentSessionEventTypes.AgentStateChanged, (ev) => {
+      if (closed) return;
+      research.noteSpeaking(ev.newState === "speaking");
+      if (ev.oldState === "speaking" && ev.newState !== "speaking") {
+        if (nvcLiveHelping) {
+          nvcLiveHelping = false;
+          void agent.updateInstructions(liveListenInstructions()).catch((err) =>
+            console.warn("[voice:live] NVC live listen restore failed:", err),
+          );
+        }
+        ui.endCaption(ev.newState === "listening" ? "complete" : "interrupted");
+        if (assistantAcc) lastAssistantSpeech = assistantAcc;
+        echoGuardUntil = Date.now() + 2500;
+        selfVoice.tail();
+        assistantAcc = "";
+        ui.resetAssistant();
+      }
+    });
+
     let enrichGen = 0;
     let lastUserSource: "voice" | "text" = "voice";
-    const commitAndEnrichUserTurn = (text: string, source: "voice" | "text" = "voice"): void => {
+    const recallInFlight = new Set<string>();
+
+    /**
+     * Retrieve memory before the reply is allowed to start. The lookup is
+     * fast, and answering first makes Alfred deny facts it already stores.
+     */
+    const enrichUserTurn = async (
+      text: string,
+      source: "voice" | "text" = "voice",
+    ): Promise<{ memoryBlock: string; spoken: boolean }> => {
       const gen = ++enrichGen;
       lastUserSource = source;
       ui.releaseStructured();
@@ -443,69 +544,241 @@ export default defineAgent({
           turnId: `turn_${Date.now().toString(36)}`,
           role: "user",
           text,
-          metadata: { stack: "gpt-live", jobId: ctx.job.id },
+          metadata: {
+            stack: "gpt-live",
+            jobId: ctx.job.id,
+            memoryScope: (await import("./memory-scope.js")).getVoiceMemoryScope(),
+          },
         })
         .catch((err) => console.error("[voice:live] commitTurn (user) failed:", err));
       void appendConversationTurn({ role: "user", text, source, stack: "live" }).catch((err) =>
         console.error("[voice:live] conversation history (user) failed:", err),
       );
 
+      try {
+        const [memory, decision] = await Promise.all([
+          brain.memory.retrieve({
+            text,
+            profileId: brain.profileId,
+            sessionId: brain.sessionId,
+            limit: 10,
+            memoryScope: (await import("./memory-scope.js")).getVoiceMemoryScope(),
+          }),
+          sessionPolicy.companion
+            ? Promise.resolve({ action: "chat" as const, appendOffer: false, systemHint: undefined })
+            : brain.briefing.handleUserTurn(text),
+        ]);
+        if (closed || gen !== enrichGen) return { memoryBlock: "", spoken: false };
+
+        const top = memory.items[0]?.content?.split("\n")[0]?.trim() ?? "";
+        const supervisor = top.match(/\b(?:hasSupervisor|reportsTo|supervisorOf)\s+(.+)$/i);
+        ui.publishActivity("Searching memory", {
+          label: (supervisor?.[1] || top || text).trim(),
+          kind: "search",
+        });
+
+        const memoryBlock = memory.items.map((m, i) => `[${i + 1}] ${m.content}`).join("\n");
+        const duplex = duplexSession();
+        if (duplex && memoryBlock) {
+          duplex.appendThinking(clipAppend(`Retrieved long-term memory for this turn:\n${memoryBlock}`));
+        }
+
+        if (decision.action === "chat" && decision.appendOffer && duplex) {
+          duplex.appendThinking(
+            clipAppend(
+              `${decision.systemHint ?? ""}\nAfter your short reply, ask: ${brain.briefing.offerCloser}`,
+            ),
+          );
+        } else if (decision.action === "play") {
+          if (decision.newsHeadlines?.length) {
+            brain.news.rememberHeadlines(decision.newsHeadlines);
+          }
+          ui.beginCaption(decision.speech, {
+            layout: "briefing",
+            display: decision.payload.display,
+          });
+          ui.revealCaption(decision.speech);
+          duplex?.appendCommentary(clipAppend(decision.speech));
+          return { memoryBlock, spoken: true };
+        } else if (decision.action === "playNews") {
+          if (decision.newsHeadlines?.length) {
+            brain.news.rememberHeadlines(decision.newsHeadlines);
+          }
+          ui.beginCaption(decision.speech, {
+            layout: "briefing",
+            display: formatNewsForDisplay(decision.newsHeadlines ?? []),
+          });
+          duplex?.appendCommentary(clipAppend(decision.speech));
+          return { memoryBlock, spoken: true };
+        } else if (decision.action === "decline") {
+          ui.beginCaption("");
+          ui.revealCaption(decision.speech);
+          duplex?.appendCommentary(clipAppend(decision.speech));
+          return { memoryBlock, spoken: true };
+        }
+
+        return { memoryBlock, spoken: false };
+      } catch (err) {
+        console.warn("[voice:live] turn enrichment failed:", err);
+        return { memoryBlock: "", spoken: false };
+      }
+    };
+
+    const recallInstructions = (memoryBlock: string): string => {
+      if (!memoryBlock.trim()) {
+        return "No stored memory matched this question. Say so only if none of the facts you were given answer it. Do not invent a person, role, or date.";
+      }
+      return [
+        "Stored memory was retrieved before you answer. These are facts you remember.",
+        "If one of them answers the question, say that fact plainly.",
+        "Do not say something is unrecorded when it appears here.",
+        clipAppend(memoryBlock),
+      ].join("\n");
+    };
+
+    const answerWithMemory = async (
+      text: string,
+      source: "voice" | "text",
+      extraInstructions = "",
+    ): Promise<void> => {
+      if (recallInFlight.has(text)) return;
+      recallInFlight.add(text);
+      try {
+        const { memoryBlock, spoken } = await enrichUserTurn(text, source);
+        if (closed || spoken) return;
+        const instructions = [extraInstructions.trim(), recallInstructions(memoryBlock)]
+          .filter(Boolean)
+          .join("\n\n");
+        session.generateReply({
+          userInput: text,
+          inputModality: "text",
+          instructions,
+        });
+      } catch (err) {
+        console.error("[voice:live] generateReply after memory failed:", err);
+      } finally {
+        setTimeout(() => recallInFlight.delete(text), 3_000);
+      }
+    };
+
+    const liveListenInstructions = (): string =>
+      `${voiceInstructions}\n\n${buildNvcLiveListenInstructions()}`;
+
+    const applyNvcCommand = (command: Extract<UiCommand, { type: "nvc" }>): void => {
+      if (closed) return;
       void (async () => {
         try {
-          const [memory, decision] = await Promise.all([
-            brain.memory.retrieve({
-              text,
-              profileId: brain.profileId,
-              sessionId: brain.sessionId,
-              limit: 8,
-            }),
-            brain.briefing.handleUserTurn(text),
-          ]);
-          if (closed || gen !== enrichGen) return;
-
-          const duplex = duplexSession();
-          if (!duplex) return;
-
-          if (memory.items.length) {
-            const block = memory.items.map((m, i) => `[${i + 1}] ${m.content}`).join("\n");
-            duplex.appendThinking(
-              clipAppend(`Retrieved long-term memory for this turn:\n${block}`),
-            );
+          if (command.action === "help") {
+            if (!(nvcPractice?.active && nvcPractice.mode === "live")) return;
+            const heard = (command.topic?.trim() || lastNvcHeard).trim();
+            try {
+              session.interrupt();
+            } catch {
+              /* ignore */
+            }
+            if (!heard) {
+              nvcLiveHelping = true;
+              session.generateReply({
+                inputModality: "text",
+                instructions: "Say only: I haven't caught a line yet. Then stop.",
+              });
+              return;
+            }
+            const help = buildNvcLiveHelpInstructions(heard);
+            nvcLiveHelping = true;
+            await agent.updateInstructions(`${voiceInstructions}\n\n${help}`);
+            session.generateReply({ inputModality: "text", instructions: help });
+            console.log(`[voice:live] NVC live help for: "${heard.slice(0, 160)}"`);
+            return;
           }
 
-          if (decision.action === "chat" && decision.appendOffer) {
-            duplex.appendThinking(
-              clipAppend(
-                `${decision.systemHint ?? ""}\nAfter your short reply, ask: ${brain.briefing.offerCloser}`,
-              ),
-            );
-          } else if (decision.action === "play") {
-            if (decision.newsHeadlines?.length) {
-              brain.news.rememberHeadlines(decision.newsHeadlines);
+          if (command.action === "end") {
+            if (nvcPractice?.mode === "live") {
+              nvcPractice = null;
+              lastNvcHeard = "";
+              lastNvcHelpSpoken = "";
+              nvcLiveHelping = false;
+              try {
+                session.interrupt();
+              } catch {
+                /* ignore */
+              }
+              await restoreVoiceInstructions?.();
+              console.log("[voice:live] NVC live ended");
+              return;
             }
-            // Structured Daily Brief layout for the voice HUD; speech still drives TTS.
-            ui.beginCaption(decision.speech, {
-              layout: "briefing",
-              display: decision.payload.display,
-            });
-            ui.revealCaption(decision.speech);
-            duplex.appendCommentary(clipAppend(decision.speech));
-          } else if (decision.action === "playNews") {
-            if (decision.newsHeadlines?.length) {
-              brain.news.rememberHeadlines(decision.newsHeadlines);
+            if (!nvcPractice?.active) {
+              session.generateReply({
+                inputModality: "text",
+                instructions:
+                  "Devon asked to end NVC practice, but none is active. Say briefly that you are ready whenever they want to start.",
+              });
+              return;
             }
-            ui.beginCaption(decision.speech, {
-              layout: "briefing",
-              display: formatNewsForDisplay(decision.newsHeadlines ?? []),
-            });
-            duplex.appendCommentary(clipAppend(decision.speech));
-          } else if (decision.action === "decline") {
-            ui.beginCaption("");
-            ui.revealCaption(decision.speech);
-            duplex.appendCommentary(clipAppend(decision.speech));
+            const debrief = buildNvcDebriefInstructions(nvcPractice);
+            await agent.updateInstructions(`${voiceInstructions}\n\n${debrief}`);
+            try {
+              session.interrupt();
+            } catch {
+              /* ignore */
+            }
+            session.generateReply({ inputModality: "text", instructions: debrief });
+            console.log("[voice:live] NVC practice ending — debrief");
+            return;
           }
+
+          const config = normalizeNvcConfig({
+            mode: command.mode ?? nvcPractice?.mode,
+            heat: command.heat ?? nvcPractice?.heat,
+            beginner: command.beginner ?? nvcPractice?.beginner,
+            topic: command.topic ?? nvcPractice?.topic ?? "",
+            topicSource: command.topicSource ?? nvcPractice?.topicSource,
+          });
+
+          if (command.action === "configure") {
+            nvcPractice = {
+              ...config,
+              active: Boolean(nvcPractice?.active),
+              startedAt: nvcPractice?.startedAt ?? new Date().toISOString(),
+            };
+            console.log(
+              `[voice:live] NVC configure mode=${config.mode} heat=${config.heat} beginner=${config.beginner} topic=${config.topic || "(invent)"}`,
+            );
+            return;
+          }
+
+          nvcPractice = {
+            ...config,
+            active: true,
+            startedAt: new Date().toISOString(),
+          };
+          if (config.mode === "live") {
+            lastNvcHeard = "";
+            lastNvcHelpSpoken = "";
+            nvcLiveHelping = false;
+            await agent.updateInstructions(liveListenInstructions());
+            try {
+              session.interrupt();
+            } catch {
+              /* ignore */
+            }
+            console.log("[voice:live] NVC live listening");
+            return;
+          }
+          const practice = buildNvcPracticeInstructions(config);
+          const opening = buildNvcOpeningInstructions(config);
+          await agent.updateInstructions(`${voiceInstructions}\n\n${practice}`);
+          try {
+            session.interrupt();
+          } catch {
+            /* ignore */
+          }
+          session.generateReply({ inputModality: "text", instructions: opening });
+          console.log(
+            `[voice:live] NVC practice start mode=${config.mode} heat=${config.heat} beginner=${config.beginner} topic=${config.topic || "(invent)"}`,
+          );
         } catch (err) {
-          console.warn("[voice:live] turn enrichment failed:", err);
+          console.error("[voice:live] NVC practice command failed:", err);
         }
       })();
     };
@@ -513,12 +786,55 @@ export default defineAgent({
     session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (ev) => {
       if (closed || !ev.transcript.trim()) return;
       const text = ev.transcript.trim();
+      if (heardOwnVoice(text)) {
+        console.log(`[voice:live] echo ignored: ${text.slice(0, 120)}`);
+        return;
+      }
 
       // HUD first — never block speech / enrichment on data-channel publish.
       ui.publishUser(text, ev.isFinal ? "final" : "partial");
 
-      if (!ev.isFinal) return;
-      commitAndEnrichUserTurn(text);
+      if (!ev.isFinal) {
+        research.noteUserPartial();
+        return;
+      }
+      if (nvcPractice?.active && nvcPractice.mode === "live") {
+        if (!nvcHeardIsHelpEcho(text, lastNvcHelpSpoken)) lastNvcHeard = text;
+        if (!nvcLiveHelping) {
+          try {
+            session.interrupt();
+          } catch {
+            /* keep the overheard line from turning into a reply */
+          }
+        }
+        return;
+      }
+      research.onUserTurn(text);
+      lastAcceptedUser = text;
+      try {
+        session.interrupt();
+      } catch {
+        /* the automatic reply may not have started */
+      }
+      const nvcIntent = parseNvcVoiceCommand(text);
+      if (nvcIntent) {
+        void enrichUserTurn(text);
+        applyNvcCommand(
+          nvcIntent.action === "end"
+            ? { type: "nvc", action: "end" }
+            : {
+                type: "nvc",
+                action: "start",
+                mode: nvcIntent.config.mode,
+                heat: nvcIntent.config.heat,
+                beginner: nvcIntent.config.beginner,
+                topic: nvcIntent.config.topic,
+                topicSource: nvcIntent.config.topicSource,
+              },
+        );
+        return;
+      }
+      void answerWithMemory(text, "voice");
     });
 
     session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (ev) => {
@@ -533,6 +849,8 @@ export default defineAgent({
       if (msg.role !== "assistant") return;
       const text = (msg.textContent ?? String(msg.content ?? "")).trim();
       if (!text) return;
+      if (nvcPractice?.active && nvcPractice.mode === "live") lastNvcHelpSpoken = text;
+      research.noteAssistantText(text);
 
       // Fallback caption if GPT-Live deltas were sparse.
       if (!assistantAcc || text.length > assistantAcc.length) {
@@ -563,31 +881,42 @@ export default defineAgent({
 
     /** Typed chat arrives on `alfred.control` and LiveKit `lk.chat`. */
     let sessionReady = false;
-    const pendingTyped: string[] = [];
+    const pendingTyped: Array<{ text: string; context?: string }> = [];
     let lastTyped = { text: "", at: 0 };
 
-    const submitTypedText = (text: string): void => {
+    const submitTypedText = (text: string, context?: string): void => {
       if (closed) return;
       const now = Date.now();
-      if (text === lastTyped.text && now - lastTyped.at < 1_500) return;
+      if (text === lastTyped.text && now - lastTyped.at < 1_500 && !context) return;
       lastTyped = { text, at: now };
       if (!sessionReady) {
-        pendingTyped.push(text);
+        pendingTyped.push({ text, context });
         return;
       }
       ui.publishUser(text, "final");
-      commitAndEnrichUserTurn(text, "text");
+      research.onUserTurn(text);
       try {
         session.interrupt();
       } catch (err) {
         console.warn("[voice:live] interrupt before typed reply failed:", err);
       }
-      try {
-        session.generateReply({ userInput: text, inputModality: "text" });
-        console.log(`[voice:live] typed turn (${text.length} chars)`);
-      } catch (err) {
-        console.error("[voice:live] generateReply (text) failed:", err);
-      }
+      const meeting = context?.trim() ? meetingAsideBlock(clipMeetingContext(context)) : "";
+      void (async () => {
+        if (meeting) {
+          try {
+            await agent.updateInstructions(`${voiceInstructions}\n\n${meeting}`);
+          } catch (err) {
+            console.warn("[voice:live] meeting context instructions failed:", err);
+          }
+        }
+        const meetingInstructions = meeting
+          ? "Answer only the question they just asked about the meeting. The transcript is in your instructions. Do not recite it."
+          : "";
+        await answerWithMemory(text, "text", meetingInstructions);
+        console.log(
+          `[voice:live] typed turn (${text.length} chars${meeting ? `, meeting ${meeting.length} chars` : ""})`,
+        );
+      })();
     };
 
     ctx.room.on(
@@ -601,6 +930,10 @@ export default defineAgent({
         }
         handleLiveControlPayload(payload, topic, {
           onText: submitTypedText,
+          onMemoryScope: (scope) => {
+            void import("./memory-scope.js").then(({ setVoiceMemoryScope }) => setVoiceMemoryScope(scope));
+          },
+          onNvc: applyNvcCommand,
           onStop: () => {
             try {
               session.interrupt();
@@ -648,11 +981,26 @@ export default defineAgent({
       return;
     }
 
+    sessionPolicy.companion = isCompanionVoiceIdentity(phoneIdentity);
+    if (sessionPolicy.companion) {
+      console.log(`[voice:live] ${phoneIdentity} — briefing and headlines stay off`);
+      const companionInstructions = [
+        await buildLiveVoiceInstructions(brain, { companion: true, prelude }),
+        liveVoice.instruction ? `Speak in this voice: ${liveVoice.instruction}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      await agent.updateInstructions(companionInstructions).catch((err) => {
+        console.warn("[voice:live] companion instructions failed:", err);
+      });
+    }
+
     await session.start({
       agent,
       room: ctx.room,
       inputOptions: {
         participantIdentity: phoneIdentity,
+        noiseCancellation: selfVoice.input,
         // Unique Talk rooms end when the caller leaves. Robot rooms stay up
         // through a rematch flicker; hangup deletes the room.
         closeOnDisconnect: !robotRoom,
@@ -665,8 +1013,22 @@ export default defineAgent({
       },
     });
 
+    const playback = session.output.audio;
+    if (playback) {
+      const play = playback.captureFrame.bind(playback);
+      const stop = playback.clearBuffer.bind(playback);
+      playback.captureFrame = async (frame) => {
+        selfVoice.hearOwnVoice(frame);
+        return play(frame);
+      };
+      playback.clearBuffer = () => {
+        selfVoice.interrupted();
+        stop();
+      };
+    }
+
     sessionReady = true;
-    for (const queued of pendingTyped.splice(0)) submitTypedText(queued);
+    for (const queued of pendingTyped.splice(0)) submitTypedText(queued.text, queued.context);
 
     if (robotRoom) {
       watchRobotPhone(ctx.room, session, phoneIdentity, () => {

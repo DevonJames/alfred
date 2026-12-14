@@ -24,9 +24,27 @@ export type UiLayout = "voice" | "chat";
 export type UiCommand =
   | { type: "layout"; layout: UiLayout }
   | { type: "dictate"; active: boolean }
-  | { type: "text"; text: string }
+  | {
+      type: "text";
+      text: string;
+      speak?: boolean;
+      context?: string;
+      modelId?: string;
+      memoryScope?: { projectId?: string; mode?: "global" | "none" };
+    }
+  | { type: "model"; modelId: string }
+  | { type: "memory-scope"; memoryScope?: { projectId?: string; mode?: "global" | "none" } }
   | { type: "stop" }
-  | { type: "mute"; muted: boolean };
+  | { type: "mute"; muted: boolean }
+  | {
+      type: "nvc";
+      action: "start" | "end" | "configure" | "help";
+      mode?: "coach-demo" | "me-practice" | "live";
+      heat?: "mild" | "warm" | "hot";
+      beginner?: boolean;
+      topic?: string;
+      topicSource?: "user" | "alfred";
+    };
 
 /** Encode an `alfred.control` payload for LiveKit publishData. */
 export function encodeControlCommand(command: UiCommand): Uint8Array {
@@ -40,6 +58,17 @@ export function encodeControlCommand(command: UiCommand): Uint8Array {
   );
 }
 
+export interface NvcRubricDisplay {
+  when: string;
+  mode: "coach-demo" | "me-practice";
+  heat: "mild" | "warm" | "hot";
+  topic: string;
+  overall: number;
+  scores: Array<{ id: string; label: string; score: number; note: string }>;
+  summary: string;
+  markdown: string;
+}
+
 export interface CaptionMessage {
   channel: typeof CAPTION_TOPIC;
   /** start = new utterance, reveal = more of it is spoken, end = finished. */
@@ -47,6 +76,8 @@ export interface CaptionMessage {
   text: string;
   reason: string | null;
   atMs: number | null;
+  layout?: "briefing" | "nvc-rubric" | null;
+  nvcDisplay?: NvcRubricDisplay | null;
 }
 
 export interface UserTranscriptMessage {
@@ -97,12 +128,19 @@ export function parseVoiceMessage(raw: string, topic?: string | null): VoiceMess
 
   if (channel === CAPTION_TOPIC) {
     if (type !== "start" && type !== "reveal" && type !== "end") return null;
+    const layout = body.layout === "briefing" || body.layout === "nvc-rubric" ? body.layout : null;
+    const nvcDisplay =
+      layout === "nvc-rubric" && body.display && typeof body.display === "object"
+        ? (body.display as NvcRubricDisplay)
+        : null;
     return {
       channel: CAPTION_TOPIC,
       type,
       text,
       reason: typeof body.reason === "string" ? body.reason : null,
       atMs,
+      layout,
+      nvcDisplay,
     };
   }
 
@@ -140,17 +178,40 @@ export interface CaptionState {
 
 export const IDLE_CAPTION: CaptionState = { text: "", revealed: 0, speaking: false };
 
+/** Same spoken reply growing, or an earlier prefix of it republished. */
+function sameUtterance(prev: string, next: string): boolean {
+  const a = prev.trim();
+  const b = next.trim();
+  if (!a || !b) return false;
+  return b.startsWith(a) || a.startsWith(b);
+}
+
 export function applyCaption(state: CaptionState, message: CaptionMessage): CaptionState {
   switch (message.type) {
-    case "start":
-      return { text: message.text, revealed: 0, speaking: true };
-    case "reveal":
-      return {
-        // `reveal` may also extend the utterance, so take the longer text.
-        text: message.text.length > state.text.length ? message.text : state.text,
-        revealed: Math.max(state.revealed, message.text.length),
-        speaking: true,
-      };
+    case "start": {
+      const incoming = message.text;
+      // GPT-Live opens a turn with an empty start, then reveals the growing
+      // reply. A second empty start (tee + deltas, or a mid-reply append)
+      // must not wipe the offer that was just tacked onto this utterance.
+      if (!incoming.trim()) {
+        if (state.text) return { ...state, speaking: true };
+        return { text: "", revealed: 0, speaking: true };
+      }
+      if (sameUtterance(state.text, incoming)) {
+        const text = incoming.length >= state.text.length ? incoming : state.text;
+        return { text, revealed: Math.min(state.revealed, text.length), speaking: true };
+      }
+      return { text: incoming, revealed: 0, speaking: true };
+    }
+    case "reveal": {
+      if (!message.text) return { ...state, speaking: true };
+      if (!state.text || sameUtterance(state.text, message.text)) {
+        const text = !state.text || message.text.length >= state.text.length ? message.text : state.text;
+        const revealed = Math.max(state.revealed, Math.min(message.text.length, text.length));
+        return { text, revealed, speaking: true };
+      }
+      return { text: message.text, revealed: message.text.length, speaking: true };
+    }
     case "end": {
       const full = message.text || state.text;
       const completed =

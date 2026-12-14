@@ -126,6 +126,11 @@ export default function Settings() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
   });
 
+  const updateModelMode = useMutation({
+    mutationFn: (modelMode: "cloud" | "local") => patchSettings({ modelMode }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
+  });
+
   const verify = useMutation({ mutationFn: verifyMemory });
   const rebuild = useMutation({ mutationFn: rebuildIndexes });
 
@@ -265,6 +270,39 @@ export default function Settings() {
                   </Notice>
                 </View>
               ) : null}
+            </View>
+
+            <View className="mt-8">
+              <Label>Models</Label>
+              <Text className="mt-1.5 text-xs leading-5 text-faint">
+                Local only runs chat, notes, memory, and briefing on your workstation. You can
+                turn this back off from here. Privacy set to local only keeps it on.
+              </Text>
+              <View className="mt-3 space-y-3">
+                {([
+                  ["cloud", "Cloud allowed", "Use cloud models, and a local one when you pick it in Talk."],
+                  ["local", "Local only", "Nothing is sent to OpenAI, xAI, ElevenLabs, or Deepgram."],
+                ] as const).map(([key, title, detail]) => {
+                  const active = (current.localOnly ? "local" : current.modelMode || "cloud") === key;
+                  const locked = current.privacyMode === "local_only" && key === "cloud";
+                  return (
+                    <Pressable
+                      key={key}
+                      disabled={active || locked || updateModelMode.isPending}
+                      onPress={() => updateModelMode.mutate(key)}
+                      className={cn("active:opacity-70", locked && "opacity-40")}
+                    >
+                      <Card className={cn(active && "border-brass bg-brass/10")}>
+                        <View className="flex-row items-center justify-between">
+                          <Text className={cn("text-base", active ? "text-brass" : "text-bone")}>{title}</Text>
+                          {active ? <Check color="#D8A54A" size={16} /> : null}
+                        </View>
+                        <Text className="mt-1.5 text-xs leading-5 text-faint">{detail}</Text>
+                      </Card>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
 
             <View className="mt-8">

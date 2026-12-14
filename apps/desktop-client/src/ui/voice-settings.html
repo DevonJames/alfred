@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alfred // voice</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+    <style>
+      :root { --bg:#0b0f14; --fg:#e8eef5; --muted:#8b9bb0; --line:#1c2733; --mint:#3dffc4; --warn:#e0c07e; }
+      * { box-sizing: border-box; }
+      body { margin:0; min-height:100vh; font-family:"IBM Plex Mono", ui-monospace, monospace; background: radial-gradient(900px 500px at 10% -10%, #163049 0%, transparent 55%), var(--bg); color:var(--fg); padding:2rem 1.25rem 3rem; }
+      main { width:min(42rem, 100%); margin:0 auto; }
+      h1 { font-family:Syne, sans-serif; font-weight:800; letter-spacing:.04em; margin:0 0 .25rem; }
+      .sub, .hint { color:var(--muted); font-size:.8rem; line-height:1.45; }
+      section { margin-top:1.4rem; padding-top:1rem; border-top:1px solid var(--line); }
+      h2 { font-family:Syne, sans-serif; font-size:1rem; margin:0 0 .6rem; }
+      label { display:flex; gap:.55rem; align-items:flex-start; margin:.45rem 0; cursor:pointer; }
+      .kind { color:var(--mint); font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; }
+      select, input, textarea, button { font:inherit; color:var(--fg); background:#101820; border:1px solid var(--line); border-radius:2px; }
+      select, input, textarea { width:100%; padding:.55rem .7rem; }
+      textarea { min-height:7rem; resize:vertical; }
+      .row { display:flex; gap:.5rem; margin-top:.55rem; flex-wrap:wrap; }
+      button { padding:.55rem .9rem; cursor:pointer; }
+      button.primary { background:var(--mint); color:#062018; border-color:var(--mint); font-weight:600; }
+      button:disabled { opacity:.45; cursor:wait; }
+      #status { min-height:1.2em; margin-top:.8rem; }
+      #status.error { color:var(--warn); }
+      audio { width:100%; margin-top:.6rem; }
+      .hidden { display:none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Voice</h1>
+      <p class="sub">The next Talk session uses this model. Nothing is billed while you are not talking.</p>
+      <section>
+        <h2>Model</h2>
+        <label><input type="radio" name="stack" value="cascade" /> <span><span class="kind">Low-latency</span><br />LiveKit + ElevenLabs</span></label>
+        <label><input type="radio" name="stack" value="live" /> <span><span class="kind">Realtime</span><br />GPT-Live</span></label>
+        <label><input type="radio" name="stack" value="live2" /> <span><span class="kind">Realtime</span><br />ElevenLabs Speech Engine</span></label>
+      </section>
+      <section id="eleven-panel">
+        <h2>ElevenLabs voice</h2>
+        <p class="hint">The same voice id is used for low-latency speech and the Speech Engine.</p>
+        <label>Saved voices
+          <select id="eleven-voices"></select>
+        </label>
+        <div class="row">
+          <input id="eleven-name" type="text" placeholder="Name" />
+          <input id="eleven-id" type="text" placeholder="Voice ID" />
+          <button type="button" id="eleven-add">Add</button>
+        </div>
+      </section>
+      <section id="gpt-panel" class="hidden">
+        <h2>GPT-Live voice</h2>
+        <label>Saved voices
+          <select id="gpt-voices"></select>
+        </label>
+        <label>Voice prompt
+          <textarea id="gpt-prompt" placeholder="Describe the voice…"></textarea>
+        </label>
+        <label>Name
+          <input id="gpt-name" type="text" placeholder="Name for this voice" />
+        </label>
+        <div class="row">
+          <button type="button" class="primary" id="gpt-generate">Generate</button>
+          <button type="button" id="gpt-save" disabled>Save</button>
+        </div>
+        <p class="hint">Generate speaks a short request with ElevenLabs, then plays the new GPT-Live voice introducing itself. Save keeps the name you typed and the voice id OpenAI returned.</p>
+        <audio id="gpt-audio" controls hidden></audio>
+      </section>
+      <p id="status"></p>
+    </main>
+    <script src="/alfred-base.js"></script>
+    <script>
+      const api = (path) => (typeof alfredUrl === "function" ? alfredUrl(path) : path);
+      const statusEl = document.getElementById("status");
+      let choice = null;
+      let preview = null;
+
+      function setStatus(text, error) {
+        statusEl.textContent = text || "";
+        statusEl.className = error ? "error" : "";
+      }
+      function fillSelect(el, voices, selected) {
+        el.innerHTML = voices.map((voice) => `<option value="${voice.id}">${voice.name}</option>`).join("");
+        if (selected) el.value = selected;
+      }
+      function showPanels() {
+        const stack = document.querySelector("input[name=stack]:checked")?.value;
+        document.getElementById("eleven-panel").classList.toggle("hidden", stack === "live");
+        document.getElementById("gpt-panel").classList.toggle("hidden", stack !== "live");
+      }
+      async function load() {
+        const res = await fetch(api("/settings/voice/choice"));
+        const data = await res.json();
+        choice = data.choice;
+        document.querySelectorAll("input[name=stack]").forEach((input) => {
+          input.disabled = data.localOnly && input.value !== "cascade";
+        });
+        const selected = data.localOnly ? "cascade" : choice.stack;
+        document.querySelector(`input[name=stack][value="${selected}"]`).checked = true;
+        if (data.localOnly) setStatus("Local-only mode is on, so Talk uses the workstation model. Cloud voice stays off.");
+        fillSelect(document.getElementById("eleven-voices"), choice.elevenLabsVoices, choice.selectedElevenLabsVoiceId);
+        fillSelect(document.getElementById("gpt-voices"), choice.gptLiveVoices, choice.selectedGptLiveVoiceId);
+        const current = choice.gptLiveVoices.find((voice) => voice.id === choice.selectedGptLiveVoiceId);
+        if (current?.prompt) document.getElementById("gpt-prompt").value = current.prompt;
+        showPanels();
+      }
+      async function saveStack(stack) {
+        setStatus("Saving…");
+        const res = await fetch(api("/settings/voice/choice"), {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ stack }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Could not save");
+        choice = data.choice;
+        setStatus("The next Talk session will use this model.");
+      }
+      document.querySelectorAll("input[name=stack]").forEach((input) => {
+        input.addEventListener("change", () => {
+          showPanels();
+          saveStack(input.value).catch((err) => setStatus(err.message, true));
+        });
+      });
+      document.getElementById("eleven-voices").addEventListener("change", async (event) => {
+        const res = await fetch(api("/settings/voice/choice"), {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ selectedElevenLabsVoiceId: event.target.value }),
+        });
+        const data = await res.json();
+        if (!res.ok) return setStatus(data.error || "Could not save", true);
+        choice = data.choice;
+        setStatus("ElevenLabs voice saved for the next session.");
+      });
+      document.getElementById("gpt-voices").addEventListener("change", async (event) => {
+        const voice = choice.gptLiveVoices.find((item) => item.id === event.target.value);
+        if (voice?.prompt) document.getElementById("gpt-prompt").value = voice.prompt;
+        const res = await fetch(api("/settings/voice/choice"), {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ selectedGptLiveVoiceId: event.target.value }),
+        });
+        const data = await res.json();
+        if (!res.ok) return setStatus(data.error || "Could not save", true);
+        choice = data.choice;
+        setStatus("GPT-Live voice saved for the next session.");
+      });
+      document.getElementById("eleven-add").addEventListener("click", async () => {
+        const name = document.getElementById("eleven-name").value.trim();
+        const id = document.getElementById("eleven-id").value.trim();
+        if (!name || !id) return setStatus("Enter a name and a voice id.", true);
+        const res = await fetch(api("/settings/voice/elevenlabs"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name, id }),
+        });
+        const data = await res.json();
+        if (!res.ok) return setStatus(data.error || "Could not add that voice", true);
+        choice = data.choice;
+        fillSelect(document.getElementById("eleven-voices"), choice.elevenLabsVoices, choice.selectedElevenLabsVoiceId);
+        document.getElementById("eleven-name").value = "";
+        document.getElementById("eleven-id").value = "";
+        setStatus(`${name} added.`);
+      });
+      document.getElementById("gpt-generate").addEventListener("click", async () => {
+        const prompt = document.getElementById("gpt-prompt").value.trim();
+        const name = document.getElementById("gpt-name").value.trim();
+        const button = document.getElementById("gpt-generate");
+        button.disabled = true;
+        document.getElementById("gpt-save").disabled = true;
+        setStatus("Generating the voice, then asking it to introduce itself…");
+        try {
+          const res = await fetch(api("/settings/voice/gpt-live/preview"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ prompt, name }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Preview failed");
+          preview = data.voice;
+          const audio = document.getElementById("gpt-audio");
+          audio.hidden = false;
+          audio.src = `data:audio/wav;base64,${data.wavBase64}`;
+          await audio.play().catch(() => undefined);
+          document.getElementById("gpt-save").disabled = false;
+          setStatus("If you like it, save it. Generate again for another try.");
+        } catch (err) {
+          setStatus(err.message || "Preview failed", true);
+        } finally {
+          button.disabled = false;
+        }
+      });
+      document.getElementById("gpt-save").addEventListener("click", async () => {
+        if (!preview) return;
+        const res = await fetch(api("/settings/voice/gpt-live"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(preview),
+        });
+        const data = await res.json();
+        if (!res.ok) return setStatus(data.error || "Could not save", true);
+        choice = data.choice;
+        preview = null;
+        fillSelect(document.getElementById("gpt-voices"), choice.gptLiveVoices, choice.selectedGptLiveVoiceId);
+        document.getElementById("gpt-save").disabled = true;
+        setStatus("Saved. The next GPT-Live session will use it.");
+      });
+      load().catch((err) => setStatus(err.message || "Could not load voice settings", true));
+    </script>
+  </body>
+</html>

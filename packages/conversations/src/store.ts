@@ -14,6 +14,7 @@ import type {
 const EMPTY_INDEX: ConversationIndexFile = {
   activeId: null,
   forceNewNext: false,
+  pendingProjectId: null,
   conversations: [],
 };
 
@@ -50,6 +51,7 @@ function toSummary(record: ConversationRecord): ConversationSummary {
     stack: record.stack,
     preview: record.preview,
     messageCount: record.messageCount,
+    projectId: record.projectId ?? null,
   };
 }
 
@@ -88,6 +90,8 @@ export class ConversationStore {
       this.indexCache = {
         activeId: typeof parsed.activeId === "string" ? parsed.activeId : null,
         forceNewNext: Boolean(parsed.forceNewNext),
+        pendingProjectId:
+          typeof parsed.pendingProjectId === "string" ? parsed.pendingProjectId : null,
         conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
       };
     } catch {
@@ -147,12 +151,25 @@ export class ConversationStore {
   }
 
   /** Mark that the next ensureActive should open a fresh conversation. */
-  async prepareNew(): Promise<void> {
+  async prepareNew(projectId?: string | null): Promise<void> {
     return this.enqueue(async () => {
       const index = await this.readIndex();
       index.forceNewNext = true;
       index.activeId = null;
+      index.pendingProjectId = projectId ?? null;
       await this.writeIndex(index);
+    });
+  }
+
+  async assignProject(id: string, projectId: string | null): Promise<ConversationRecord | null> {
+    return this.enqueue(async () => {
+      const record = await this.readRecord(id);
+      if (!record) return null;
+      record.projectId = projectId;
+      record.updatedAt = new Date().toISOString();
+      await this.writeRecord(record);
+      await this.upsertSummary(toSummary(record));
+      return record;
     });
   }
 
@@ -178,6 +195,7 @@ export class ConversationStore {
   private async createNewUnlocked(opts?: {
     stack?: ConversationStack;
     now?: Date;
+    projectId?: string | null;
   }): Promise<ConversationRecord> {
     const now = (opts?.now ?? new Date()).toISOString();
     const record: ConversationRecord = {
@@ -187,6 +205,7 @@ export class ConversationStore {
       updatedAt: now,
       modality: "voice",
       stack: opts?.stack,
+      projectId: opts?.projectId ?? null,
       preview: "",
       messageCount: 0,
       messages: [],
@@ -212,6 +231,7 @@ export class ConversationStore {
     idleMergeMs?: number;
     now?: Date;
     stack?: ConversationStack;
+    projectId?: string | null;
   }): Promise<ConversationRecord> {
     return this.enqueue(async () => {
       const now = opts?.now ?? new Date();
@@ -219,7 +239,10 @@ export class ConversationStore {
       const index = await this.readIndex();
 
       if (opts?.forceNew || index.forceNewNext) {
-        return this.createNewUnlocked({ stack: opts?.stack, now });
+        const projectId =
+          opts?.projectId !== undefined ? opts.projectId : (index.pendingProjectId ?? null);
+        index.pendingProjectId = null;
+        return this.createNewUnlocked({ stack: opts?.stack, now, projectId });
       }
 
       if (index.activeId) {

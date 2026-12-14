@@ -1,5 +1,5 @@
 import { Tabs } from "expo-router";
-import { Archive, Bot, CalendarDays, Mic, MessageSquare, Pill, Settings, Sunrise } from "lucide-react-native";
+import { Archive, Bot, CalendarDays, Mic, MessageSquare, Settings, Sunrise } from "lucide-react-native";
 import { useEffect, useState } from "react";
 import { AppState } from "react-native";
 import { BRASS, INK } from "@/components/ui";
@@ -76,8 +76,7 @@ export default function TabLayout() {
       <Tabs.Screen
         name="medicine"
         options={{
-          title: "Meds",
-          tabBarIcon: ({ color, size }) => <Pill color={color} size={size ?? 22} />,
+          href: null,
         }}
       />
       <Tabs.Screen

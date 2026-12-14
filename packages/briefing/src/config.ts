@@ -21,8 +21,18 @@ export interface BriefingConfig {
   includeIngestedNotes: boolean;
   /** Speak untaken morning medicine. Mid-day and evening briefings are not built yet. */
   includeMedicineMorning: boolean;
+  /** FitnessAlly training + meals from the pushed day plan. */
+  includeFitness: boolean;
+  /** Helmsman bills/cards/debts/payoff from the pushed day plan. */
+  includeFinance: boolean;
   newsSources: string[];
   agendaCalendarIds: string[];
+  /** Speak today's drive. Direction flips at commuteSwitchTime. */
+  includeCommute: boolean;
+  homeAddress: string;
+  workAddress: string;
+  /** Local HH:MM. Before this, the brief is the drive to work. At this time and after, the drive home. */
+  commuteSwitchTime: string;
   llmGreeting: boolean;
   /** on = always; off = never; request = only when user asks / ?launches=1 */
   launchesMode: LaunchesMode;
@@ -92,6 +102,8 @@ export function loadBriefingConfig(overrides: Partial<BriefingConfig> = {}): Bri
       overrides.includeIngestedNotes ?? envFlag("BRIEFING_INCLUDE_INGESTED_NOTES", true),
     includeMedicineMorning:
       overrides.includeMedicineMorning ?? envFlag("BRIEFING_INCLUDE_MEDICINE_MORNING", false),
+    includeFitness: overrides.includeFitness ?? envFlag("BRIEFING_INCLUDE_FITNESS", true),
+    includeFinance: overrides.includeFinance ?? envFlag("BRIEFING_INCLUDE_FINANCE", true),
     newsSources:
       overrides.newsSources ??
       newsRaw
@@ -99,6 +111,10 @@ export function loadBriefingConfig(overrides: Partial<BriefingConfig> = {}): Bri
         .map((s) => s.trim())
         .filter(Boolean),
     agendaCalendarIds: overrides.agendaCalendarIds ?? [],
+    includeCommute: overrides.includeCommute ?? false,
+    homeAddress: overrides.homeAddress ?? "",
+    workAddress: overrides.workAddress ?? "",
+    commuteSwitchTime: overrides.commuteSwitchTime ?? "15:00",
     llmGreeting: overrides.llmGreeting ?? envFlag("BRIEFING_LLM_GREETING", true),
     launchesMode:
       overrides.launchesMode ??

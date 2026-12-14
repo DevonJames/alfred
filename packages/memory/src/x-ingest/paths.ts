@@ -1,10 +1,10 @@
 import path from "node:path";
-import { resolveRepoRoot } from "../local-provider.js";
+import { alfredDataRoot } from "../local-provider.js";
 
 export function defaultXIngestDir(profileId: string): string {
   const fromEnv = process.env.ALFRED_X_INGEST_DIR?.trim();
   if (fromEnv) return path.resolve(fromEnv);
-  return path.join(resolveRepoRoot(), "data", "memory", profileId, "ingest");
+  return path.join(alfredDataRoot(), "memory", profileId, "ingest");
 }
 
 export function defaultXSourcesPath(profileId: string): string {
@@ -19,7 +19,7 @@ export function defaultBriefingDataDir(profileId: string, dir?: string): string 
   const base =
     dir?.trim() ||
     process.env.BRIEFING_CACHE_DIR?.trim() ||
-    path.join(resolveRepoRoot(), "data", "briefing", profileId);
+    path.join(alfredDataRoot(), "briefing", profileId);
   return path.resolve(base);
 }
 

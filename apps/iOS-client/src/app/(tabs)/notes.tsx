@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { router, type Href } from "expo-router";
 import { useEffect } from "react";
-import { Plus } from "lucide-react-native";
+import { Plus, Radio, Upload } from "lucide-react-native";
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, { FadeIn, FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -16,6 +16,7 @@ import {
   FAINT,
   INK,
   Label,
+  LINE,
   MUTED,
   Loading,
   Notice,
@@ -71,13 +72,29 @@ export default function NotesTab() {
           </View>
           <View style={styles.headerRight}>
             <ConnectionPill mode={mode} busy={discovering} onPress={() => rediscover().catch(() => {})} />
-            <Pressable
-              onPress={() => router.push("/notes/record" as Href)}
-              style={styles.captureBtn}
-              disabled={!connected}
-            >
-              <Plus color={INK} size={18} />
-            </Pressable>
+            <View style={styles.headerActions}>
+              <Pressable
+                onPress={() => router.push("/notes/live" as Href)}
+                style={styles.uploadBtn}
+                disabled={!connected}
+              >
+                <Radio color={BRASS} size={16} />
+              </Pressable>
+              <Pressable
+                onPress={() => router.push("/notes/upload" as Href)}
+                style={styles.uploadBtn}
+                disabled={!connected}
+              >
+                <Upload color={BRASS} size={16} />
+              </Pressable>
+              <Pressable
+                onPress={() => router.push("/notes/record" as Href)}
+                style={styles.captureBtn}
+                disabled={!connected}
+              >
+                <Plus color={INK} size={18} />
+              </Pressable>
+            </View>
           </View>
         </View>
 
@@ -109,7 +126,7 @@ export default function NotesTab() {
             {(notes.data?.length ?? 0) === 0 ? (
               <Empty
                 title="No audio notes yet"
-                detail="Record a short or long note here, or upload one from the Notes tab on your Mac."
+                detail="Record a short or long note here, or upload a recording and photos from this phone."
               />
             ) : (
               <Animated.View entering={FadeIn} style={styles.list}>
@@ -168,6 +185,15 @@ const styles = StyleSheet.create({
     marginBottom: 18,
   },
   headerRight: { alignItems: "flex-end", gap: 10 },
+  headerActions: { flexDirection: "row", gap: 8 },
+  uploadBtn: {
+    width: 36,
+    height: 36,
+    borderWidth: 1,
+    borderColor: LINE,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   captureBtn: {
     width: 36,
     height: 36,

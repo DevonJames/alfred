@@ -36,10 +36,17 @@ export function resolveRepoRoot(start = process.cwd()): string {
   return path.resolve(start);
 }
 
+/** Repo `data/` unless `ALFRED_DATA_ROOT` points at Application Support. */
+export function alfredDataRoot(start = process.cwd()): string {
+  const fromEnv = process.env.ALFRED_DATA_ROOT?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  return path.join(resolveRepoRoot(start), "data");
+}
+
 export function defaultMemoryPath(profileId: string): string {
   const fromEnv = process.env.ALFRED_MEMORY_PATH;
   if (fromEnv && fromEnv.trim()) return path.resolve(fromEnv);
-  return path.join(resolveRepoRoot(), "data", "memory", `${profileId}.jsonl`);
+  return path.join(alfredDataRoot(), "memory", `${profileId}.jsonl`);
 }
 
 /**

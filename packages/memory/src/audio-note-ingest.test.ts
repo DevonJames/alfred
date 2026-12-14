@@ -4,9 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   attachAudioNotePhoto,
+  attachAudioNoteVideo,
   audioNoteFromEpisode,
   completeAudioNote,
   ingestAudioNote,
+  patchAudioNoteDetails,
+  updateAudioNoteExpanded,
   updateAudioNoteProgress,
 } from "./audio-note-ingest.js";
 import { OipLocalMemoryProvider } from "./oip-local/provider.js";
@@ -71,6 +74,9 @@ describe("ingestAudioNote", () => {
     expect(episode?.drefs.recording).toBe(result.fileEntityId);
     expect(episode?.schema?.processingStatus).toBe("completed");
     expect(episode?.schema?.takeaways).toEqual(["Ship the pricing change Friday"]);
+    expect(provider.sqlite.listAudioNoteEpisodes(10).some((row) => row.id === result.episodeId)).toBe(
+      true,
+    );
 
     const retrieved = await provider.retrieve({
       text: "what were the action items from the weekly standup note",
@@ -167,6 +173,33 @@ describe("ingestAudioNote", () => {
     expect(photo.offsetSeconds).toBe(94);
     expect(photo.analysis?.fullText).toContain("pricing");
 
+    const providerBefore = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const fileHits = providerBefore.sqlite.findBySearchSubstring("Lecture · still at");
+    expect(fileHits.length).toBeGreaterThan(0);
+    const entityHit = fileHits.find((row) => row.record_type === "Entity") ?? fileHits[0]!;
+    const file = await providerBefore.resolveRef(entityHit.id);
+    expect(file?.type).toBe("Entity");
+    expect(file?.schemaType).toBe("https://schema.org/ImageObject");
+    expect(file?.drefs.isPartOf).toBe(started.episodeId);
+    expect(file?.drefs.sourceArtifact).toBe(photo.artifactId);
+    expect(file?.alfred?.entityClass).toBe("audio_note_photo");
+
+    const artifact = await providerBefore.resolveRef(photo.artifactId);
+    expect(artifact?.type).toBe("Artifact");
+    expect(artifact?.drefs.isPartOf).toBe(started.episodeId);
+    expect(artifact?.originalFilename).toBe("slide.jpg");
+
+    const episodeBefore = await providerBefore.resolveRef(started.episodeId);
+    const hasPart = episodeBefore?.drefs.hasPart;
+    const hasPartIds = Array.isArray(hasPart) ? hasPart : [hasPart];
+    expect(hasPartIds).toContain(file?.id);
+
+    const inbound = providerBefore.sqlite.edgesTo(started.episodeId);
+    expect(inbound.some((edge) => edge.source_id === file?.id && edge.predicate === "isPartOf")).toBe(true);
+    const outbound = providerBefore.sqlite.edgesFrom(started.episodeId);
+    expect(outbound.some((edge) => edge.target_id === file?.id && edge.predicate === "hasPart")).toBe(true);
+    expect((fileHits[0]?.search_text ?? "").toLowerCase()).toMatch(/photo|still|image/);
+
     await completeAudioNote({
       episodeId: started.episodeId,
       transcript: "We walked through the pricing slide.",
@@ -187,5 +220,303 @@ describe("ingestAudioNote", () => {
     expect(parsed.photos[0]?.offsetSeconds).toBe(94);
     expect(parsed.photos[0]?.analysis?.fullText).toContain("Q3 pricing");
     expect(parsed.summary).toBe("Walked through the pricing slide.");
+    const hasPartAfter = episode?.drefs.hasPart;
+    const hasPartAfterIds = Array.isArray(hasPartAfter) ? hasPartAfter : [hasPartAfter];
+    expect(hasPartAfterIds).toContain(file?.id);
+  });
+
+  it("keeps the brief summary when an expanded version is saved", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-audionote-expand-"));
+    dirs.push(root);
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+
+    const started = await ingestAudioNote({
+      filename: "long.m4a",
+      bytes: FAKE_M4A,
+      mimeType: "audio/mp4",
+      title: "Long tour",
+      transcript: "Kitchen has new appliances.",
+      metadata: {
+        summary: "Walked the kitchen.",
+        takeaways: ["New appliances"],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: [],
+        template: "meeting",
+      },
+    });
+
+    await updateAudioNoteExpanded({
+      episodeId: started.episodeId,
+      summary: "A longer walkthrough of the kitchen, including the appliance brands and layout.",
+      takeaways: ["New appliances", "Layout works for two cooks", "Need to measure the pantry"],
+    });
+
+    await completeAudioNote({
+      episodeId: started.episodeId,
+      transcript: "Kitchen has new appliances.",
+      metadata: {
+        summary: "Walked the kitchen.",
+        takeaways: ["New appliances"],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: [],
+        template: "meeting",
+      },
+    });
+
+    const provider = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const parsed = audioNoteFromEpisode((await provider.resolveRef(started.episodeId))!);
+    expect(parsed.summary).toBe("Walked the kitchen.");
+    expect(parsed.takeaways).toEqual(["New appliances"]);
+    expect(parsed.expandedSummary).toContain("appliance brands");
+    expect(parsed.expandedTakeaways).toHaveLength(3);
+  });
+
+  it("lets a user correct inferred attendees without rewriting the brief", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-audionote-edit-"));
+    dirs.push(root);
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+
+    const started = await ingestAudioNote({
+      filename: "names.m4a",
+      bytes: FAKE_M4A,
+      mimeType: "audio/mp4",
+      title: "Standup",
+      transcript: "Sara and Devon talked.",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday"],
+        nextSteps: [{ text: "Write the email", assignee: "Deven" }],
+        openQuestions: [],
+        attendees: ["Deven", "Sarah", "Alex"],
+        template: "meeting",
+      },
+    });
+
+    await completeAudioNote({
+      episodeId: started.episodeId,
+      transcript: "Sara and Devon talked.",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday"],
+        nextSteps: [{ text: "Write the email", assignee: "Devon" }],
+        openQuestions: [],
+        attendees: ["Devon", "Sara"],
+        template: "meeting",
+      },
+      writeObservations: false,
+    });
+
+    const provider = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const parsed = audioNoteFromEpisode((await provider.resolveRef(started.episodeId))!);
+    expect(parsed.summary).toBe("Covered the standup.");
+    expect(parsed.takeaways).toEqual(["Ship Friday"]);
+    expect(parsed.attendees).toEqual(["Devon", "Sara"]);
+    expect(parsed.nextSteps[0]).toEqual({ text: "Write the email", assignee: "Devon" });
+  });
+
+  it("keeps successive detail edits on a shared provider without a full rebuild", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-audionote-edit-shared-"));
+    dirs.push(root);
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+
+    const provider = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const started = await ingestAudioNote({
+      filename: "names.m4a",
+      bytes: FAKE_M4A,
+      mimeType: "audio/mp4",
+      title: "Standup",
+      transcript: "Sara and Devon talked.",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday"],
+        nextSteps: [{ text: "Write the email", assignee: "Deven" }],
+        openQuestions: [],
+        attendees: ["Deven"],
+        template: "meeting",
+      },
+      provider,
+    });
+
+    const first = await provider.resolveRef(started.episodeId);
+    const learnedAt = first?.provenance?.learnedAt || first?.learnedAt || first?.createdAt;
+
+    await completeAudioNote({
+      episodeId: started.episodeId,
+      transcript: "Sara and Devon talked.",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday"],
+        nextSteps: [{ text: "Write the email", assignee: "Devon" }],
+        openQuestions: [],
+        attendees: ["Devon"],
+        template: "meeting",
+        location: "Alexandria",
+      },
+      writeObservations: false,
+      provider,
+    });
+
+    await completeAudioNote({
+      episodeId: started.episodeId,
+      transcript: "Sara and Devon talked.",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday", "Weekly cadence"],
+        nextSteps: [{ text: "Write the email", assignee: "Devon" }],
+        openQuestions: ["When is the launch?"],
+        attendees: ["Devon", "Sara"],
+        template: "meeting",
+        location: "Alexandria",
+      },
+      writeObservations: false,
+      provider,
+    });
+
+    const latest = await provider.resolveRef(started.episodeId);
+    const parsed = audioNoteFromEpisode(latest!);
+    expect(parsed.takeaways).toEqual(["Ship Friday", "Weekly cadence"]);
+    expect(parsed.attendees).toEqual(["Devon", "Sara"]);
+    expect(parsed.openQuestions).toEqual(["When is the launch?"]);
+    expect(parsed.location).toBe("Alexandria");
+    expect(latest?.provenance?.learnedAt || latest?.learnedAt).toBe(learnedAt);
+    expect(provider.sqlite.listByType("Episode", 10).some((row) => row.id === started.episodeId)).toBe(
+      true,
+    );
+  });
+
+  it("patches note details without rewriting the transcript revision payload", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-audionote-patch-"));
+    dirs.push(root);
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+
+    const provider = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const started = await ingestAudioNote({
+      filename: "edit.m4a",
+      bytes: FAKE_M4A,
+      mimeType: "audio/mp4",
+      title: "Standup",
+      transcript: "Sara and Devon talked.",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday"],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: ["Deven"],
+        template: "meeting",
+      },
+      provider,
+    });
+    await patchAudioNoteDetails({
+      episodeId: started.episodeId,
+      title: "Standup",
+      metadata: {
+        summary: "Covered the standup.",
+        takeaways: ["Ship Friday"],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: ["Devon", "Sara"],
+        template: "meeting",
+        location: "Alexandria",
+      },
+      provider,
+    });
+    const parsed = audioNoteFromEpisode((await provider.resolveRef(started.episodeId))!);
+    expect(parsed.attendees).toEqual(["Devon", "Sara"]);
+    expect(parsed.location).toBe("Alexandria");
+    expect(parsed.transcript).toBe("Sara and Devon talked.");
+  });
+
+  it("attaches a video and keeps it when the note completes", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-audionote-video-"));
+    dirs.push(root);
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+
+    const started = await ingestAudioNote({
+      filename: "walkthrough.m4a",
+      bytes: FAKE_M4A,
+      mimeType: "audio/mp4",
+      title: "Walkthrough",
+      transcript: "",
+      metadata: {
+        summary: "",
+        takeaways: [],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: [],
+        template: "meeting",
+      },
+    });
+
+    const video = await attachAudioNoteVideo({
+      episodeId: started.episodeId,
+      filename: "clip.mov",
+      bytes: Buffer.from("fake-mov"),
+      mimeType: "video/quicktime",
+      offsetSeconds: 42,
+      durationSeconds: 8,
+      audioFileOffsetSeconds: 40,
+    });
+
+    expect(video.offsetSeconds).toBe(42);
+    expect(video.durationSeconds).toBe(8);
+    expect(video.audioFileOffsetSeconds).toBe(40);
+
+    const providerBefore = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const fileHits = providerBefore.sqlite.findBySearchSubstring("Walkthrough · video at");
+    expect(fileHits.length).toBeGreaterThan(0);
+    const entityHit = fileHits.find((row) => row.record_type === "Entity") ?? fileHits[0]!;
+    const file = await providerBefore.resolveRef(entityHit.id);
+    expect(file?.type).toBe("Entity");
+    expect(file?.schemaType).toBe("https://schema.org/VideoObject");
+    expect(file?.drefs.isPartOf).toBe(started.episodeId);
+    expect(file?.drefs.sourceArtifact).toBe(video.artifactId);
+    expect(file?.alfred?.entityClass).toBe("audio_note_video");
+
+    const artifact = await providerBefore.resolveRef(video.artifactId);
+    expect(artifact?.type).toBe("Artifact");
+    expect(artifact?.drefs.isPartOf).toBe(started.episodeId);
+    expect(artifact?.originalFilename).toBe("clip.mov");
+
+    const episodeBefore = await providerBefore.resolveRef(started.episodeId);
+    const hasPart = episodeBefore?.drefs.hasPart;
+    const hasPartIds = Array.isArray(hasPart) ? hasPart : [hasPart];
+    expect(hasPartIds).toContain(file?.id);
+
+    const inbound = providerBefore.sqlite.edgesTo(started.episodeId);
+    expect(inbound.some((edge) => edge.source_id === file?.id && edge.predicate === "isPartOf")).toBe(true);
+    const outbound = providerBefore.sqlite.edgesFrom(started.episodeId);
+    expect(outbound.some((edge) => edge.target_id === file?.id && edge.predicate === "hasPart")).toBe(true);
+    expect((fileHits[0]?.search_text ?? "").toLowerCase()).toMatch(/video/);
+
+    await completeAudioNote({
+      episodeId: started.episodeId,
+      transcript: "We filmed the whiteboard.",
+      metadata: {
+        summary: "Filmed the whiteboard.",
+        takeaways: [],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: [],
+        template: "meeting",
+      },
+    });
+
+    const provider = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const episode = await provider.resolveRef(started.episodeId);
+    const parsed = audioNoteFromEpisode(episode!);
+    expect(parsed.videos).toHaveLength(1);
+    expect(parsed.videos[0]?.filename).toBe("clip.mov");
+    expect(parsed.videos[0]?.offsetSeconds).toBe(42);
+    expect(parsed.videos[0]?.audioFileOffsetSeconds).toBe(40);
+    const hasPartAfter = episode?.drefs.hasPart;
+    const hasPartAfterIds = Array.isArray(hasPartAfter) ? hasPartAfter : [hasPartAfter];
+    expect(hasPartAfterIds).toContain(file?.id);
   });
 });

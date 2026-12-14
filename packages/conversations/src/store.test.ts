@@ -70,6 +70,20 @@ describe("ConversationStore", () => {
     expect(next.id).not.toBe(first.id);
   });
 
+  it("files a new chat under a project and can move it", async () => {
+    const store = await freshStore();
+    const created = await store.ensureActive({
+      forceNew: true,
+      projectId: "did:memory:alexandria",
+      now: new Date("2026-09-29T12:00:00.000Z"),
+    });
+    expect(created.projectId).toBe("did:memory:alexandria");
+    const listed = await store.list();
+    expect(listed[0]?.projectId).toBe("did:memory:alexandria");
+    const moved = await store.assignProject(created.id, null);
+    expect(moved?.projectId).toBeNull();
+  });
+
   it("upgrades modality to mixed when voice and text appear", async () => {
     const store = await freshStore();
     const t0 = new Date("2026-09-29T12:00:00.000Z");

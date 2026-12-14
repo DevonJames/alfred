@@ -11,6 +11,12 @@ import { AppState, type AppStateStatus } from "react-native";
 import { create } from "zustand";
 import { isNotBuiltYet, sessionStatus } from "../desktop-api";
 import type { VoiceStack } from "../types";
+import { stopCallService } from "./call-service";
+import {
+  resumeVoiceBackgroundHold,
+  startVoiceBackgroundHold,
+  stopVoiceBackgroundHold,
+} from "./background-audio";
 import {
   VoiceUnavailableError,
   isLiveKitAvailable,
@@ -18,7 +24,7 @@ import {
 } from "./livekit-transport";
 import type { VoiceSessionHandle } from "./livekit-transport";
 import { CAPTION_TOPIC, IDLE_CAPTION, applyCaption, revealedText } from "./protocol";
-import type { CaptionState, UiCommand, UiLayout, VoiceMessage } from "./protocol";
+import type { CaptionState, NvcRubricDisplay, UiCommand, UiLayout, VoiceMessage } from "./protocol";
 
 export type VoicePhase = "idle" | "connecting" | "live" | "error";
 
@@ -47,9 +53,13 @@ interface VoiceStore {
   /** Which Mac voice worker is serving Talk; null until status/token says. */
   voiceStack: VoiceStack | null;
   caption: CaptionState;
+  /** Latest NVC practice rubric card (from alfred.caption layout=nvc-rubric). */
+  nvcRubric: NvcRubricDisplay | null;
   /** Live STT of the user, replaced until the agent marks it final. */
   userPartial: string | null;
   userFinal: string[];
+  /** When each final landed, parallel to userFinal. Used to group one speaker's sentences. */
+  userFinalAt: number[];
   error: string | null;
   /**
    * Continuous conversation: keep LiveKit + AVAudioSession alive through lock
@@ -75,8 +85,10 @@ const EMPTY = {
   room: null,
   voiceStack: null as VoiceStack | null,
   caption: IDLE_CAPTION,
+  nvcRubric: null as NvcRubricDisplay | null,
   userPartial: null,
   userFinal: [] as string[],
+  userFinalAt: [] as number[],
   error: null,
   keepAliveInBackground: false,
 };
@@ -91,13 +103,19 @@ export const useVoice = create<VoiceStore>((set) => ({
   applyMessage: (message) =>
     set((current) => {
       if (message.channel === CAPTION_TOPIC) {
-        return { caption: applyCaption(current.caption, message) };
+        const caption = applyCaption(current.caption, message);
+        if (message.type === "start" && message.nvcDisplay) {
+          return { caption, nvcRubric: message.nvcDisplay };
+        }
+        return { caption };
       }
       if (message.type === "partial") return { userPartial: message.text };
       // A final line is committed history; the partial that produced it goes.
+      if (!message.text) return { userPartial: null };
       return {
         userPartial: null,
-        userFinal: message.text ? [...current.userFinal, message.text] : current.userFinal,
+        userFinal: [...current.userFinal, message.text],
+        userFinalAt: [...current.userFinalAt, message.atMs ?? Date.now()],
       };
     }),
 
@@ -189,15 +207,39 @@ async function stopSharedSession(opts: StopVoiceOptions = {}): Promise<void> {
   if (opts.endedByUser) useVoice.getState().set({ endedByUser: true });
   useVoice.getState().set({ keepAliveInBackground: false });
   useVoice.getState().reset();
+  void stopVoiceBackgroundHold();
+  void stopCallService();
   if (active) await active.disconnect().catch(() => {});
 }
+
+let resumeTimer: ReturnType<typeof setTimeout> | null = null;
 
 function bindVoiceAppState(): () => void {
   if (appStateBound) return () => {};
   appStateBound = true;
   const sub = AppState.addEventListener("change", (next: AppStateStatus) => {
+    if (resumeTimer) {
+      clearTimeout(resumeTimer);
+      resumeTimer = null;
+    }
+    if (useVoice.getState().keepAliveInBackground) {
+      // Lock plays a short system sound that interrupts the session. Notes
+      // survive because their recorder is allowed to keep running. Wait until
+      // that interruption is over, then turn the same session back on.
+      // Do not start a CallKit call, and do not call audioSessionDidActivate.
+      // Either one takes the audio unit away from this session, and the next
+      // spoken tool result crashes while the phone is still locked.
+      if (next !== "background") return;
+      resumeTimer = setTimeout(() => {
+        resumeTimer = null;
+        if (!useVoice.getState().keepAliveInBackground) return;
+        void resumeVoiceBackgroundHold()
+          .then(() => sessionHandle?.setMicrophoneEnabled(useVoice.getState().micEnabled))
+          .catch(() => undefined);
+      }, 700);
+      return;
+    }
     if (next !== "background") return;
-    if (useVoice.getState().keepAliveInBackground) return;
     void stopSharedSession();
   });
   return () => {
@@ -206,9 +248,23 @@ function bindVoiceAppState(): () => void {
   };
 }
 
-/** Mount once in the tab shell so background policy outlives the Talk screen. */
+/** Mount once in the tab shell so lock-screen audio policy outlives Talk. */
 export function VoiceSessionHost() {
+  const keepAlive = useVoice((s) => s.keepAliveInBackground);
+
   useEffect(() => bindVoiceAppState(), []);
+
+  useEffect(() => {
+    if (!keepAlive) {
+      void stopVoiceBackgroundHold();
+      void stopCallService();
+      return;
+    }
+    void startVoiceBackgroundHold().catch((err) => {
+      console.warn("[voice] background hold failed", err);
+    });
+  }, [keepAlive]);
+
   return null;
 }
 

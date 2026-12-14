@@ -11,7 +11,19 @@ import * as Linking from "expo-linking";
 import { router, useFocusEffect } from "expo-router";
 import { History, Keyboard, Plus, Radio, Send, Sunrise } from "lucide-react-native";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { AppState, Image, Pressable, ScrollView, Text, TextInput, View, type ImageSourcePropType } from "react-native";
+import {
+  ActionSheet,
+  Alert,
+  AppState,
+  Image,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+  type ImageSourcePropType,
+} from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
@@ -31,22 +43,26 @@ import { useConnection } from "@/lib/connection";
 import { isRobotAudioEnabled, isRobotTalkEnabled } from "@/lib/robot-audio";
 import { rediscover } from "@/lib/discovery";
 import {
+  classifyAsideSignoff,
   desktopErrorMessage,
   getBriefing,
   listConversations,
   prepareNewConversation,
+  memorySettingsState,
   sendTurn,
+  sessionStatus,
   setActiveConversation,
 } from "@/lib/desktop-api";
+import { contextBeforeWake, findAlfredWake, mergeHeardTranscript } from "@/lib/live-notes";
 import { stripMarkdown } from "@/lib/markdown";
 import { useConversationSession, useSession } from "@/lib/session";
 import type { BriefingDisplaySection, ConversationSummary, ConversationTurn } from "@/lib/types";
 import {
   setCallServiceHandlers,
   setCallServiceMuted,
-  startCallService,
   stopCallService,
 } from "@/lib/voice/call-service";
+import { abortLiveListen, beginLiveListen, waitForLiveListenIdle } from "@/lib/voice/live-listen";
 import {
   useSpokenCaption,
   useVoice,
@@ -54,10 +70,31 @@ import {
   useVoiceSession,
 } from "@/lib/voice/use-voice";
 import type { VoiceBlocker } from "@/lib/voice/use-voice";
-import type { UiLayout } from "@/lib/voice/protocol";
+import { groupSpeakerTurns } from "@/lib/nvc-live-groups";
+import { speakNvcLiveHelp } from "@/lib/nvc-live-speak";
+import { shareNvcFeedback } from "@/lib/nvc-export";
+import type { NvcRubricDisplay, UiLayout } from "@/lib/voice/protocol";
 
 /** Shared height for the voice control strip (mode, Shhh, mute, start/stop). */
 const CONTROL_SIZE = 56;
+
+function ActionSheetIOSSafe(
+  title: string,
+  options: string[],
+  onPick: (index: number) => void,
+): void {
+  // Lazy require keeps Android bundles from needing ActionSheetIOS.
+  const sheet = require("react-native").ActionSheetIOS as {
+    showActionSheetWithOptions: (
+      opts: { options: string[]; cancelButtonIndex: number; title?: string },
+      cb: (i: number) => void,
+    ) => void;
+  };
+  sheet.showActionSheetWithOptions(
+    { title, options, cancelButtonIndex: options.length - 1 },
+    onPick,
+  );
+}
 
 /**
  * After hold-to-talk release (mic off), leave LiveKit once Alfred has had time
@@ -121,12 +158,27 @@ export default function Talk() {
   const [continuousActive, setContinuousActive] = useState(false);
   /** Continuous-only: mute mic without ending the conversation. */
   const [micMuted, setMicMuted] = useState(false);
+  const [memoryProjects, setMemoryProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const [memoryScope, setMemoryScope] = useState<{ projectId?: string; mode?: "global" | "none" }>({
+    mode: "global",
+  });
+  useEffect(() => {
+    memorySettingsState()
+      .then((state) => setMemoryProjects(state.projects ?? []))
+      .catch(() => {});
+  }, []);
   const [waveCollapsed, setWaveCollapsed] = useState(false);
   const [draft, setDraft] = useState("");
   const [robotAudio, setRobotAudio] = useState(false);
   const [robotTalk, setRobotTalk] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [briefOpen, setBriefOpen] = useState(false);
+  /** Transcription-only until a wake phrase opens a GPT-Live session. */
+  const [liveMode, setLiveMode] = useState(false);
+  const [livePhase, setLivePhase] = useState<"off" | "listening" | "talking">("off");
+  const [standbyLine, setStandbyLine] = useState("");
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [appActive, setAppActive] = useState(AppState.currentState === "active");
 
   const history = useQuery({
     queryKey: ["conversations"],
@@ -199,19 +251,47 @@ export default function Talk() {
   const endedByUser = useVoice((s) => s.endedByUser);
   const userPartial = useVoice((s) => s.userPartial);
   const userFinal = useVoice((s) => s.userFinal);
+  const userFinalAt = useVoice((s) => s.userFinalAt);
   const captionSpeaking = useVoice((s) => s.caption.speaking);
   const caption = useSpokenCaption();
   const fullCaption = useVoice((s) => s.caption.text);
   const setVoice = useVoice((s) => s.set);
   const { start, stop, setMic, setLayout, sendVoiceText, publishControl } = useVoiceSession();
+  const nvcRubric = useVoice((s) => s.nvcRubric);
+  const [nvcActive, setNvcActive] = useState(false);
+  const [nvcLive, setNvcLive] = useState(false);
+  const nvcLiveFromRef = useRef(0);
+  const [nvcHelpReply, setNvcHelpReply] = useState("");
+  const [nvcHelpBusy, setNvcHelpBusy] = useState(false);
+  const [nvcSheetOpen, setNvcSheetOpen] = useState(false);
 
   const scroller = useRef<ScrollView>(null);
   const voiceScroller = useRef<ScrollView>(null);
+  const livePhaseRef = useRef(livePhase);
+  livePhaseRef.current = livePhase;
+  const liveModeRef = useRef(liveMode);
+  liveModeRef.current = liveMode;
+  const standbyTranscriptRef = useRef("");
+  const standbyFromRef = useRef(0);
+  const standbyLineRef = useRef("");
+  const liveOpeningRef = useRef("");
+  const liveRecentRef = useRef<string[]>([]);
+  const seenVoiceFinalsRef = useRef(0);
+  const listenWantedRef = useRef(false);
+  const listenGenRef = useRef(0);
+  const stopListenRef = useRef<(() => void) | null>(null);
 
   const voiceBlocked = blocker !== "none";
   const inVoiceLayout = layout === "voice" && !voiceBlocked;
   const robotSession = robotTalk;
   const phoneIsVoice = !robotTalk || robotAudio;
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppActive(next === "active");
+    });
+    return () => sub.remove();
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -228,6 +308,10 @@ export default function Talk() {
   // up across other tabs, like the desktop iframe.
   useEffect(() => {
     if (focused) return;
+    if (liveModeRef.current) {
+      void stopLiveModeRef.current();
+      return;
+    }
     const conversation =
       robotSession || (micMode === "continuous" && continuousActive);
     if (conversation && phase === "live") return;
@@ -251,11 +335,11 @@ export default function Talk() {
       // Prefer the live room so typed turns join the same GPT-Live / cascade
       // session as speech. HTTP is the offline / chat-only fallback.
       if (phase === "live") {
-        await sendVoiceText(text);
+        await publishControl({ type: "text", text, memoryScope });
         return null;
       }
       const sessionId = useSession.getState().token?.sessionId;
-      return sendTurn(text, { source: "text", sessionId });
+      return sendTurn(text, { source: "text", sessionId, memoryScope });
     },
     onMutate: (text) => {
       setDraft("");
@@ -344,8 +428,19 @@ export default function Talk() {
    * Hold-to-talk only mutes (Alfred may still be speaking). Continuous / robot
    * Stop ends GPT-Live — muting alone was leaking peers and session minutes.
    */
+  const returnToListeningRef = useRef<() => Promise<void>>(async () => undefined);
+  const stopLiveModeRef = useRef<() => Promise<void>>(async () => undefined);
+
   const closeMic = useCallback(async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (liveModeRef.current) {
+      if (livePhaseRef.current === "talking") {
+        await returnToListeningRef.current();
+        return;
+      }
+      await stopLiveModeRef.current();
+      return;
+    }
     if (robotSession || micMode === "continuous") {
       setContinuousActive(false);
       await stop({ endedByUser: true }).catch(() => {});
@@ -366,6 +461,293 @@ export default function Talk() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     await publishControl({ type: "stop" });
   }, [publishControl]);
+
+  useEffect(() => {
+    if (nvcRubric) {
+      setNvcActive(false);
+      setNvcLive(false);
+      setNvcSheetOpen(true);
+    }
+  }, [nvcRubric]);
+
+  const startNvcPractice = useCallback(
+    async (
+      mode: "me-practice" | "coach-demo",
+      heat: "mild" | "warm" | "hot",
+      beginner = mode === "me-practice",
+    ) => {
+      await publishControl({
+        type: "nvc",
+        action: "start",
+        mode,
+        heat,
+        beginner: mode === "me-practice" ? beginner : false,
+        topicSource: "alfred",
+      });
+      setNvcActive(true);
+    },
+    [publishControl],
+  );
+
+  const startNvcLive = useCallback(async () => {
+    const joined = await start({ mic: true });
+    if (!joined) return;
+    nvcLiveFromRef.current = useVoice.getState().userFinal.length;
+    await publishControl({ type: "nvc", action: "start", mode: "live" });
+    setNvcActive(true);
+    setNvcLive(true);
+  }, [publishControl, start]);
+
+  const endNvcPractice = useCallback(async () => {
+    await publishControl({ type: "nvc", action: "end" });
+    setNvcActive(false);
+    setNvcLive(false);
+  }, [publishControl]);
+
+  const onNvcHelp = useCallback(async (line: string) => {
+    const text = line.trim();
+    if (!text || nvcHelpBusy) return;
+    setNvcHelpBusy(true);
+    setNvcHelpReply("");
+    try {
+      const spoken = await speakNvcLiveHelp(text);
+      setNvcHelpReply(spoken);
+    } catch (err) {
+      setNvcHelpReply(err instanceof Error ? err.message : "Couldn't speak a reply.");
+    } finally {
+      setNvcHelpBusy(false);
+    }
+  }, [nvcHelpBusy]);
+
+  const onNvcPress = useCallback(() => {
+    if (nvcActive) {
+      void endNvcPractice();
+      return;
+    }
+    const pickHeat = (mode: "me-practice" | "coach-demo", beginner: boolean) => {
+      const run = (heat: "mild" | "warm" | "hot") => void startNvcPractice(mode, heat, beginner);
+      if (Platform.OS === "ios") {
+        ActionSheetIOSSafe("Heat", ["Mild", "Warm", "Hot", "Cancel"], (i) => {
+          if (i === 0) run("mild");
+          if (i === 1) run("warm");
+          if (i === 2) run("hot");
+        });
+        return;
+      }
+      Alert.alert("Heat", undefined, [
+        { text: "Mild", onPress: () => run("mild") },
+        { text: "Warm", onPress: () => run("warm") },
+        { text: "Hot", onPress: () => run("hot") },
+        { text: "Cancel", style: "cancel" },
+      ]);
+    };
+    const pickMePractice = () => {
+      if (Platform.OS === "ios") {
+        ActionSheetIOSSafe(
+          "Beginner mode?",
+          ["Beginner (cue OFNR)", "Standard (no mid-scene hints)", "Cancel"],
+          (i) => {
+            if (i === 0) pickHeat("me-practice", true);
+            if (i === 1) pickHeat("me-practice", false);
+          },
+        );
+        return;
+      }
+      Alert.alert("Beginner mode?", "Cue the OFNR sequence while you practice?", [
+        { text: "Beginner", onPress: () => pickHeat("me-practice", true) },
+        { text: "Standard", onPress: () => pickHeat("me-practice", false) },
+        { text: "Cancel", style: "cancel" },
+      ]);
+    };
+    if (Platform.OS === "ios") {
+      ActionSheetIOSSafe("NVC practice", ["Me practice", "Coach demo", "Live", "Cancel"], (i) => {
+        if (i === 0) pickMePractice();
+        if (i === 1) pickHeat("coach-demo", false);
+        if (i === 2) void startNvcLive();
+      });
+      return;
+    }
+    Alert.alert("NVC practice", undefined, [
+      { text: "Me practice", onPress: pickMePractice },
+      { text: "Coach demo", onPress: () => pickHeat("coach-demo", false) },
+      { text: "Live", onPress: () => void startNvcLive() },
+      { text: "Cancel", style: "cancel" },
+    ]);
+  }, [endNvcPractice, nvcActive, startNvcLive, startNvcPractice]);
+
+  const disarmListen = useCallback(() => {
+    listenGenRef.current += 1;
+    listenWantedRef.current = false;
+    stopListenRef.current?.();
+    stopListenRef.current = null;
+    abortLiveListen();
+  }, []);
+
+  const armListen = useCallback(async () => {
+    const gen = ++listenGenRef.current;
+    listenWantedRef.current = true;
+    stopListenRef.current?.();
+    const stop = await beginLiveListen((event) => {
+      if (gen !== listenGenRef.current) return;
+      if (!listenWantedRef.current || livePhaseRef.current !== "listening") return;
+      if (event.kind === "denied") {
+        listenWantedRef.current = false;
+        setLiveError("Speech recognition is off, so Live mode can't listen for a wake.");
+        setLiveMode(false);
+        setLivePhase("off");
+        return;
+      }
+      if (event.kind === "unavailable") {
+        listenWantedRef.current = false;
+        setLiveError(event.message);
+        setLiveMode(false);
+        setLivePhase("off");
+        return;
+      }
+      const preview = mergeHeardTranscript(standbyTranscriptRef.current, event.text);
+      standbyLineRef.current = event.text;
+      setStandbyLine(event.text);
+      const wake = findAlfredWake(preview, standbyFromRef.current);
+      if (wake) {
+        standbyFromRef.current = wake.nextIndex;
+        standbyTranscriptRef.current = preview;
+        void openLiveTalkRef.current(wake.prompt);
+        return;
+      }
+      if (event.kind === "final") standbyTranscriptRef.current = preview;
+    });
+    if (gen !== listenGenRef.current) {
+      stop();
+      return;
+    }
+    stopListenRef.current = stop;
+  }, []);
+
+  const returnToListening = useCallback(async () => {
+    if (!liveModeRef.current || livePhaseRef.current !== "talking") return;
+    setLivePhase("listening");
+    livePhaseRef.current = "listening";
+    await stop().catch(() => undefined);
+    if (!liveModeRef.current) return;
+    standbyTranscriptRef.current = "";
+    standbyFromRef.current = 0;
+    standbyLineRef.current = "";
+    setStandbyLine("");
+    await armListen();
+  }, [armListen, stop]);
+
+  const stopLiveMode = useCallback(async () => {
+    setLiveMode(false);
+    liveModeRef.current = false;
+    setLivePhase("off");
+    livePhaseRef.current = "off";
+    setStandbyLine("");
+    disarmListen();
+    await stop().catch(() => undefined);
+  }, [disarmListen, stop]);
+  returnToListeningRef.current = returnToListening;
+  stopLiveModeRef.current = stopLiveMode;
+
+  const openLiveTalkRef = useRef<(prompt: string) => Promise<void>>(async () => undefined);
+
+  const openLiveTalk = useCallback(async (prompt: string) => {
+    if (livePhaseRef.current !== "listening") return;
+    setLivePhase("talking");
+    livePhaseRef.current = "talking";
+    liveOpeningRef.current = prompt;
+    liveRecentRef.current = [prompt];
+    seenVoiceFinalsRef.current = useVoice.getState().userFinal.length;
+    const context = contextBeforeWake(
+      `${standbyTranscriptRef.current} ${standbyLineRef.current}`.trim(),
+      prompt,
+    );
+    disarmListen();
+    await waitForLiveListenIdle();
+    try {
+      const status = await sessionStatus();
+      if (status.voiceStack !== "live") {
+        setLiveError("Live conversation needs the Mac running make alfred VOICE=live.");
+        setLivePhase("listening");
+        livePhaseRef.current = "listening";
+        if (liveModeRef.current) await armListen();
+        return;
+      }
+      const joined = await start({ mic: true });
+      if (!joined || !liveModeRef.current || livePhaseRef.current !== "talking") {
+        if (liveModeRef.current) {
+          setLiveError(useVoice.getState().error ?? "Couldn't open the live conversation.");
+          setLivePhase("listening");
+          livePhaseRef.current = "listening";
+          await armListen();
+        }
+        return;
+      }
+      if (useVoice.getState().voiceStack !== "live") {
+        setLiveError("Live conversation needs the Mac running make alfred VOICE=live.");
+        await stop().catch(() => undefined);
+        setLivePhase("listening");
+        livePhaseRef.current = "listening";
+        await armListen();
+        return;
+      }
+      await publishControl({ type: "layout", layout: "voice" });
+      await publishControl({
+        type: "text",
+        text: prompt,
+        speak: true,
+        ...(context ? { context } : {}),
+      });
+      setLiveError(null);
+    } catch (err) {
+      setLiveError(desktopErrorMessage(err, "Couldn't open the live conversation."));
+      setLivePhase("listening");
+      livePhaseRef.current = "listening";
+      if (liveModeRef.current) await armListen();
+    }
+  }, [armListen, disarmListen, publishControl, start, stop]);
+  openLiveTalkRef.current = openLiveTalk;
+
+  const toggleLiveMode = useCallback(async () => {
+    Haptics.selectionAsync();
+    if (liveModeRef.current) {
+      await stopLiveMode();
+      return;
+    }
+    if (phase === "live" || phase === "connecting") {
+      setLiveError("Stop the conversation before turning Live listening on.");
+      return;
+    }
+    setLiveError(null);
+    standbyTranscriptRef.current = "";
+    standbyFromRef.current = 0;
+    setLiveMode(true);
+    liveModeRef.current = true;
+    setLivePhase("listening");
+    livePhaseRef.current = "listening";
+    await armListen();
+  }, [armListen, phase, stopLiveMode]);
+
+  useEffect(() => {
+    if (livePhase !== "talking") return;
+    const fresh = userFinal.slice(seenVoiceFinalsRef.current);
+    if (!fresh.length) return;
+    seenVoiceFinalsRef.current = userFinal.length;
+    for (const line of fresh) {
+      if (line.trim() === liveOpeningRef.current.trim()) continue;
+      liveRecentRef.current.push(line);
+      void classifyAsideSignoff(line, liveRecentRef.current.slice(-6), "talk")
+        .then((result) => {
+          if (result.end && livePhaseRef.current === "talking") void returnToListening();
+        })
+        .catch(() => undefined);
+    }
+  }, [livePhase, returnToListening, userFinal]);
+
+  useEffect(() => {
+    return () => {
+      disarmListen();
+    };
+  }, [disarmListen]);
 
   const setMicModeAndApply = useCallback(
     (next: VoiceMicMode) => {
@@ -398,9 +780,9 @@ export default function Talk() {
   useEffect(() => {
     const keep =
       phase === "live" &&
-      (robotSession || (micMode === "continuous" && continuousActive));
+      (robotSession || liveMode || (micMode === "continuous" && continuousActive));
     setVoice({ keepAliveInBackground: keep });
-  }, [continuousActive, micMode, phase, robotSession, setVoice]);
+  }, [continuousActive, liveMode, micMode, phase, robotSession, setVoice]);
 
   // Hold-to-talk must not park forever in the SFU with mic off.
   useEffect(() => {
@@ -424,31 +806,8 @@ export default function Talk() {
     });
   }, [endedByUser, focused, layout, phase, phoneIsVoice, robotSession, start, voiceBlocked]);
 
-  // CallKit keep-alive is only needed once iOS would suspend WebRTC (lock / pocket).
-  // Starting it in the foreground has crashed continuous mode on device builds, so
-  // arm CallKit only when leaving the foreground while a conversation is live.
-  useEffect(() => {
-    const conversationLive =
-      phase === "live" &&
-      (robotSession || (micMode === "continuous" && continuousActive));
-    if (!conversationLive) {
-      void stopCallService();
-      return;
-    }
-
-    const syncCallKit = (state: string) => {
-      if (state === "background") void startCallService();
-      else void stopCallService();
-    };
-
-    syncCallKit(AppState.currentState);
-    const sub = AppState.addEventListener("change", syncCallKit);
-    return () => {
-      sub.remove();
-      void stopCallService();
-    };
-  }, [continuousActive, micMode, phase, robotSession]);
-
+  // CallKit arming lives in VoiceSessionHost (keeps working across tabs / lock).
+  // Talk only wires End / Mute from the system call UI.
   useEffect(() => {
     setCallServiceHandlers({
       onEnd: () => {
@@ -470,14 +829,6 @@ export default function Talk() {
   useEffect(() => {
     setCallServiceMuted(micMuted);
   }, [micMuted]);
-
-  // Drop CallKit only when this screen goes away *and* we are not keeping
-  // a conversation alive on another tab.
-  useEffect(() => {
-    return () => {
-      if (!useVoice.getState().keepAliveInBackground) void stopCallService();
-    };
-  }, []);
 
   const connecting = phase === "connecting";
   const busy = connecting || state === "thinking";
@@ -528,6 +879,26 @@ export default function Talk() {
               }}
             >
               <History color={BRASS} size={18} />
+            </Pressable>
+            <Pressable
+              testID="live-mode-toggle"
+              accessibilityLabel={liveMode ? "Turn off Live conversation" : "Turn on Live conversation"}
+              accessibilityState={{ selected: liveMode }}
+              onPress={() => void toggleLiveMode()}
+              style={{
+                height: 40,
+                paddingHorizontal: 12,
+                borderRadius: 20,
+                borderWidth: 1,
+                borderColor: liveMode ? "#E2574C" : "rgba(216,165,74,0.35)",
+                backgroundColor: liveMode ? "rgba(226,87,76,0.18)" : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: liveMode ? "#E2574C" : BRASS, fontSize: 12, fontWeight: "700", letterSpacing: 0.8 }}>
+                LIVE
+              </Text>
             </Pressable>
             <LayoutToggle
               layout={inVoiceLayout ? "voice" : "chat"}
@@ -615,11 +986,40 @@ export default function Talk() {
           />
         </Sheet>
 
+        <Sheet
+          visible={nvcSheetOpen && Boolean(nvcRubric)}
+          onClose={() => setNvcSheetOpen(false)}
+          title="NVC feedback"
+          testID="talk-nvc-sheet"
+        >
+          {nvcRubric ? <NvcRubricPanel display={nvcRubric} /> : null}
+        </Sheet>
+
+        {liveMode ? (
+          <View style={{ marginBottom: 8 }}>
+            <Text style={{ color: livePhase === "talking" ? BRASS : "#C7CCD6", fontSize: 13 }}>
+              {livePhase === "talking"
+                ? "Talking with Alfred. Say when you’re done and it goes back to listening."
+                : standbyLine
+                  ? "Listening…"
+                  : "Listening. Say Hey Alfred, Hello Alfred, or Good morning Alfred."}
+            </Text>
+            {standbyLine ? (
+              <Text style={{ color: "#8D939E", fontSize: 15, marginTop: 4 }}>{standbyLine}</Text>
+            ) : null}
+          </View>
+        ) : null}
+        {liveError ? (
+          <View style={{ marginBottom: 8 }}>
+            <Notice tone="error">{liveError}</Notice>
+          </View>
+        ) : null}
+
         {inVoiceLayout ? (
           <VoiceStage
             waveCollapsed={waveCollapsed}
             onToggleWave={() => setWaveCollapsed((v) => !v)}
-            track={agentAudioTrack}
+            track={appActive ? agentAudioTrack : null}
             speaking={captionSpeaking}
             userPartial={userPartial}
             userFinal={userFinal}
@@ -629,9 +1029,9 @@ export default function Talk() {
             scrollerRef={voiceScroller}
             micMode={micMode}
             onSelectMicMode={setMicModeAndApply}
-            conversation={robotSession || micMode === "continuous"}
+            conversation={liveMode || robotSession || micMode === "continuous"}
             micEnabled={micEnabled}
-            continuousActive={continuousActive}
+            continuousActive={liveMode ? livePhase !== "off" : continuousActive}
             micMuted={micMuted}
             busy={connecting}
             sessionUnavailable={sessionUnavailable}
@@ -639,6 +1039,18 @@ export default function Talk() {
             onStop={() => void closeMic()}
             onToggleMute={() => void toggleMute()}
             onStopSpeaking={() => void stopSpeaking()}
+            nvcActive={nvcActive}
+            nvcLive={nvcLive}
+            onNvcPress={onNvcPress}
+            nvcLines={groupSpeakerTurns(
+              userFinal.slice(nvcLiveFromRef.current).map((text, index) => ({
+                text,
+                atMs: userFinalAt[nvcLiveFromRef.current + index] ?? 0,
+              })),
+            )}
+            nvcHelpReply={nvcHelpReply}
+            nvcHelpBusy={nvcHelpBusy}
+            onNvcHelp={(line) => void onNvcHelp(line)}
           />
         ) : (
           <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }} keyboardVerticalOffset={8}>
@@ -658,6 +1070,44 @@ export default function Talk() {
             />
           </KeyboardAvoidingView>
         )}
+
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: 8, paddingVertical: 8 }}
+          testID="memory-scope-bar"
+        >
+          {[
+            { label: "Global", scope: { mode: "global" as const } },
+            { label: "None", scope: { mode: "none" as const } },
+            ...memoryProjects.map((project) => ({
+              label: project.name,
+              scope: { projectId: project.id },
+            })),
+          ].map((choice) => {
+            const selected = choice.scope.projectId
+              ? memoryScope.projectId === choice.scope.projectId
+              : !memoryScope.projectId && memoryScope.mode === choice.scope.mode;
+            return (
+              <Pressable
+                key={choice.label}
+                onPress={() => {
+                  setMemoryScope(choice.scope);
+                  void publishControl({ type: "memory-scope", memoryScope: choice.scope });
+                }}
+                style={{
+                  borderWidth: 1,
+                  borderColor: selected ? BRASS : "#2A2E36",
+                  borderRadius: 999,
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                }}
+              >
+                <Text style={{ color: selected ? BRASS : "#8D939E", fontSize: 13 }}>{choice.label}</Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
 
         {sessionError ? (
           <Notice tone={sessionUnavailable ? "info" : "error"} testID="session-error">
@@ -740,6 +1190,7 @@ function VoiceStage({
   speaking,
   userPartial,
   userFinal,
+  nvcLines,
   caption,
   fullCaption,
   connecting,
@@ -756,6 +1207,12 @@ function VoiceStage({
   onStop,
   onToggleMute,
   onStopSpeaking,
+  nvcActive,
+  nvcLive,
+  nvcHelpReply,
+  nvcHelpBusy,
+  onNvcPress,
+  onNvcHelp,
 }: {
   waveCollapsed: boolean;
   onToggleWave: () => void;
@@ -763,6 +1220,7 @@ function VoiceStage({
   speaking: boolean;
   userPartial: string | null;
   userFinal: string[];
+  nvcLines: string[];
   caption: string;
   fullCaption: string;
   connecting: boolean;
@@ -779,19 +1237,29 @@ function VoiceStage({
   onStop: () => void;
   onToggleMute: () => void;
   onStopSpeaking: () => void;
+  nvcActive: boolean;
+  nvcLive: boolean;
+  nvcHelpReply: string;
+  nvcHelpBusy: boolean;
+  onNvcPress: () => void;
+  onNvcHelp: (line: string) => void;
 }) {
   const ghost = fullCaption.length > caption.length ? fullCaption.slice(caption.length) : "";
-  const hasTranscript = Boolean(caption || ghost || userFinal.length || userPartial);
+  const hasTranscript = nvcLive
+    ? Boolean(nvcLines.length || userPartial || caption || ghost)
+    : Boolean(caption || ghost || userFinal.length || userPartial);
   const latestUser = userPartial ?? (userFinal.length ? userFinal[userFinal.length - 1] : null);
   const orbListening = conversation ? continuousActive : micEnabled;
 
   return (
     <View style={{ flex: 1 }} testID="voice-stage">
+      {nvcLive ? null : (
       <AgentWaveform
         track={track}
         collapsed={waveCollapsed}
         onToggleCollapsed={onToggleWave}
       />
+      )}
 
       <View
         style={{
@@ -813,7 +1281,7 @@ function VoiceStage({
             justifyContent: hasTranscript ? "flex-end" : "flex-start",
             paddingHorizontal: 14,
             paddingTop: 12,
-            paddingBottom: 80,
+            paddingBottom: nvcLive ? 108 : 80,
           }}
           showsVerticalScrollIndicator
         >
@@ -826,11 +1294,83 @@ function VoiceStage({
                 color: "#F4F1EA",
               }}
             >
-              I'm listening, whenever you are.
+              {nvcLive
+                ? "Listening. Tap Help beside the line you want an answer for."
+                : "I'm listening, whenever you are."}
             </Text>
           ) : null}
 
-          {latestUser ? (
+          {nvcLive && nvcLines.length ? (
+            <View testID="nvc-live-transcript" style={{ gap: 16, marginBottom: 16 }}>
+              {nvcLines.map((line, index) => (
+                <View
+                  key={`${index}-${line.slice(0, 32)}`}
+                  style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}
+                >
+                  <Text
+                    style={{
+                      flex: 1,
+                      fontSize: 20,
+                      lineHeight: 28,
+                      color: "#F4F1EA",
+                    }}
+                  >
+                    {line}
+                  </Text>
+                  <Pressable
+                    testID={`nvc-help-${index}`}
+                    onPress={() => onNvcHelp(line)}
+                    accessibilityLabel={`Help with: ${line}`}
+                    hitSlop={6}
+                    disabled={nvcHelpBusy}
+                    style={{
+                      marginTop: 2,
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor: BRASS,
+                      backgroundColor: "rgba(216,165,74,0.16)",
+                      opacity: nvcHelpBusy ? 0.45 : 1,
+                    }}
+                  >
+                    <Text style={{ color: BRASS, fontSize: 13, fontWeight: "700" }}>Help</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {nvcLive && (nvcHelpBusy || nvcHelpReply) ? (
+            <Text
+              testID="nvc-help-reply"
+              style={{
+                marginBottom: 16,
+                fontSize: 18,
+                lineHeight: 26,
+                color: BRASS,
+              }}
+            >
+              {nvcHelpBusy ? "Writing a reply…" : nvcHelpReply}
+            </Text>
+          ) : null}
+
+          {nvcLive && userPartial ? (
+            <Text
+              testID="voice-user-partial"
+              style={{
+                marginBottom: 12,
+                textAlign: "right",
+                fontSize: 16,
+                lineHeight: 24,
+                color: "#8D939E",
+              }}
+            >
+              {userPartial}
+            </Text>
+          ) : null}
+
+          {!nvcLive && latestUser ? (
             <Text
               testID="voice-user-partial"
               style={{
@@ -905,6 +1445,17 @@ function VoiceStage({
                   icon={<VoiceIcon source={ICONS.micMute} size={40} opacity={micMuted ? 1 : 0.9} />}
                 />
               ) : null}
+              <ControlChip
+                testID="nvc-practice"
+                active={nvcActive}
+                onPress={onNvcPress}
+                accessibilityLabel={nvcActive ? "End NVC practice" : "Start NVC practice"}
+                icon={
+                  <Text style={{ color: nvcActive ? BRASS : "#C7CCD6", fontSize: 11, fontWeight: "700" }}>
+                    NVC
+                  </Text>
+                }
+              />
             </View>
 
             <MicOrb
@@ -1068,6 +1619,36 @@ function Caption({ turn }: { turn: ConversationTurn }) {
         </Text>
       ) : null}
     </Animated.View>
+  );
+}
+
+function NvcRubricPanel({ display }: { display: NvcRubricDisplay }) {
+  return (
+    <View testID="talk-nvc-panel" className="pb-4">
+      <Text className="text-xs uppercase text-faint" style={{ letterSpacing: 1.2 }}>
+        {display.when.slice(0, 10)} · {display.mode} · {display.heat}
+      </Text>
+      <Text className="mt-2 text-sm leading-5 text-bone">{display.summary}</Text>
+      <Text className="mt-3 text-xs uppercase text-faint">Overall {display.overall}/5</Text>
+      <View className="mt-3 space-y-3">
+        {display.scores
+          .filter((score) => score.id !== "overall")
+          .map((score) => (
+            <View key={score.id}>
+              <Text className="text-sm text-brass">
+                {score.label} — {score.score}/5
+              </Text>
+              <Text className="mt-1 text-sm leading-5 text-bone">{score.note}</Text>
+            </View>
+          ))}
+      </View>
+      <Pressable
+        className="mt-5 items-center rounded-xl border border-brass/40 px-4 py-3 active:opacity-70"
+        onPress={() => void shareNvcFeedback(display)}
+      >
+        <Text className="text-sm text-brass">Download / Share</Text>
+      </Pressable>
+    </View>
   );
 }
 

@@ -63,6 +63,23 @@ Return JSON only with this shape:
  * Freeform model prose is never stored; only schema-parsed JSON.
  */
 export async function defaultDocsExtractor(input: DocsExtractInput): Promise<MemoryExtractionResult> {
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        {
+          role: "system",
+          content: "You extract structured memory as JSON. Never invent facts. Never return prose outside JSON.",
+        },
+        { role: "user", content: extractionPrompt(input) },
+      ],
+      temperature: 0,
+      json: true,
+    });
+    if (local !== undefined) return parseExtractionJson(local);
+  } catch {
+    return emptyExtraction();
+  }
   const key = process.env.OPENAI_API_KEY?.trim();
   if (!key) return emptyExtraction();
   const model = process.env.OPENAI_DOCS_EXTRACT_MODEL?.trim() || "gpt-5.6-terra";

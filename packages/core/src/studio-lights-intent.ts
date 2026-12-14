@@ -1,3 +1,4 @@
+import { isChatUtterance } from "./lookup-gate.js";
 import type { StudioLightCommand } from "./ports.js";
 
 const LIGHT_NOUN =
@@ -16,7 +17,7 @@ export function looksLikeStudioLightsTask(text: string): boolean {
  */
 export function parseStudioLightIntent(text: string): StudioLightCommand | null {
   const raw = text.trim();
-  if (!raw || TALKING_ABOUT_TOOL.test(raw)) return null;
+  if (!raw || isChatUtterance(raw) || TALKING_ABOUT_TOOL.test(raw)) return null;
 
   if (isDefaultLightsScene(raw)) {
     return { action: "set", brightness: 100, temperature: "white" };

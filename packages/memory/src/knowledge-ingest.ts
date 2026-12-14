@@ -25,6 +25,8 @@ import {
 } from "./oip-local/index.js";
 import { defaultPersonaDir, ensurePersonaFiles } from "./persona.js";
 import { SCHEMA_ORG } from "./oip-local/schema-org.js";
+import { partOfRefs, upsertNamedCollection } from "./docs-ingest/oip-write.js";
+import { ambientProjectMembership, runWithProjectIds } from "./projects.js";
 import { ingestMimeFromFilename } from "./docs-ingest/text.js";
 
 export interface KnowledgeIngestResult {
@@ -47,6 +49,7 @@ export interface KnowledgeIngestResult {
   errors: string[];
   pages?: number;
   sections?: number;
+  label?: string;
 }
 
 function confidenceToScore(c: ExportConfidence): number {
@@ -81,7 +84,14 @@ export async function ingestKnowledgeDocument(opts: {
   providerId?: string;
   /** Persist raw bytes as artifact (OIP only). */
   storeArtifact?: boolean;
+  /** Becomes a Collection hub; extracted records connect via isPartOf. */
+  label?: string;
+  projectIds?: string[];
 }): Promise<KnowledgeIngestResult> {
+  if (opts.projectIds?.length && !ambientProjectMembership()) {
+    const { projectIds, ...rest } = opts;
+    return runWithProjectIds(projectIds, () => ingestKnowledgeDocument(rest));
+  }
   const profileId = opts.profileId ?? process.env.ALFRED_PROFILE_ID ?? "profile.default";
   const providerId =
     opts.providerId ?? process.env.ALFRED_MEMORY_PROVIDER_ID ?? OIP_LOCAL_MEMORY_PROVIDER_ID;
@@ -97,6 +107,7 @@ export async function ingestKnowledgeDocument(opts: {
       providerId,
       storeArtifact: opts.storeArtifact !== false,
       errors,
+      label: opts.label,
     });
   }
 
@@ -117,6 +128,7 @@ export async function ingestKnowledgeDocument(opts: {
     providerId,
     storeArtifact: opts.storeArtifact !== false,
     errors,
+    label: opts.label,
   });
 }
 
@@ -175,6 +187,7 @@ async function ingestJsonExport(opts: {
   providerId: string;
   storeArtifact: boolean;
   errors: string[];
+  label?: string;
 }): Promise<KnowledgeIngestResult> {
   const doc = KnowledgeExportSchema.parse(opts.doc);
   const markers = ingestMarkers(opts.filename);
@@ -213,6 +226,14 @@ async function ingestJsonExport(opts: {
     const root = defaultOipMemoryRoot(opts.profileId);
     const provider = new OipLocalMemoryProvider(root);
     const now = new Date().toISOString();
+    const folderLabel = opts.label?.trim() || undefined;
+    const collectionDid = await collectionHub(provider, {
+      label: folderLabel,
+      learnedAt: now,
+      filename: opts.filename,
+      sourceType: "knowledge_export_json",
+    });
+    if (collectionDid) created.entities += 1;
     let artifactId: string | undefined;
 
     if (opts.storeArtifact) {
@@ -220,7 +241,7 @@ async function ingestJsonExport(opts: {
         mimeType: "application/json",
         originalFilename: opts.filename,
         name: opts.filename,
-        reindex: false,
+        reindex: true,
       });
       artifactId = artifact.id;
     }
@@ -261,8 +282,8 @@ async function ingestJsonExport(opts: {
             source: artifactId,
             confidence: confidenceToScore(ent.confidence),
           },
-          drefs: artifactId ? { sourceArtifact: artifactId } : {},
-        }, undefined, { reindex: false });
+          drefs: attachCollection(artifactId ? { sourceArtifact: artifactId } : {}, collectionDid),
+        }, undefined, { reindex: true });
         tempToDid.set(ent.tempId, record.id);
         created.entities += 1;
       } catch (e) {
@@ -292,7 +313,7 @@ async function ingestJsonExport(opts: {
               "@type": "Statement",
               name: `${ent.name} ${rel.predicate}`,
             },
-            drefs: { subject: subjectDid, object: objectDid },
+            drefs: attachCollection({ subject: subjectDid, object: objectDid }, collectionDid),
             alfred: {
               assertionType: assertionType(ent.confidence),
               confidence: confidenceToScore(ent.confidence),
@@ -304,7 +325,7 @@ async function ingestJsonExport(opts: {
               learnedAt: now,
               source: artifactId,
             },
-          }, undefined, { reindex: false });
+          }, undefined, { reindex: true });
           created.assertions += 1;
         } catch (e) {
           opts.errors.push(
@@ -337,11 +358,11 @@ async function ingestJsonExport(opts: {
           location,
           validTimeStart: ep.start,
           validTimeEnd: ep.end,
-          drefs: {
+          drefs: attachCollection({
             ...(location ? { occurredAt: location } : {}),
             ...(involved.length ? { involved } : {}),
             ...(artifactId ? { sourceArtifact: artifactId } : {}),
-          },
+          }, collectionDid),
           alfred: {
             confidence: confidenceToScore(ep.confidence),
             visibility: "private",
@@ -353,7 +374,7 @@ async function ingestJsonExport(opts: {
             learnedAt: now,
             source: artifactId,
           },
-        }, undefined, { reindex: false });
+        }, undefined, { reindex: true });
         tempToDid.set(ep.tempId, record.id);
         created.episodes += 1;
       } catch (e) {
@@ -380,11 +401,11 @@ async function ingestJsonExport(opts: {
           validFrom: a.validFrom ?? null,
           validUntil: a.validUntil ?? null,
           schema: { "@type": "Statement", name: a.summary },
-          drefs: {
+          drefs: attachCollection({
             subject,
             ...(objectDid ? { object: objectDid } : {}),
             ...(artifactId ? { sourceArtifact: artifactId } : {}),
-          },
+          }, collectionDid),
           alfred: {
             assertionType: assertionType(a.confidence),
             confidence: confidenceToScore(a.confidence),
@@ -403,7 +424,7 @@ async function ingestJsonExport(opts: {
             source: artifactId,
             confidence: confidenceToScore(a.confidence),
           },
-        }, undefined, { reindex: false });
+        }, undefined, { reindex: true });
         tempToDid.set(a.tempId, record.id);
         created.assertions += 1;
       } catch (e) {
@@ -428,10 +449,10 @@ async function ingestJsonExport(opts: {
             text: m.text,
             keywords: m.topics.join(", "),
           },
-          drefs: {
+          drefs: attachCollection({
             ...(related.length ? { related } : {}),
             ...(artifactId ? { sourceArtifact: artifactId } : {}),
-          },
+          }, collectionDid),
           alfred: {
             confidence: confidenceToScore(m.confidence),
             visibility: "private",
@@ -448,7 +469,7 @@ async function ingestJsonExport(opts: {
             extractionMethod: m.kind,
             confidence: confidenceToScore(m.confidence),
           },
-        }, undefined, { reindex: false });
+        }, undefined, { reindex: true });
         created.observations += 1;
       } catch (e) {
         opts.errors.push(`memory ${m.tempId}: ${e instanceof Error ? e.message : String(e)}`);
@@ -471,13 +492,11 @@ async function ingestJsonExport(opts: {
         },
         learnedAt: now,
         provenance: { sourceType: "knowledge_export_json", source: artifactId },
-        drefs: artifactId ? { sourceArtifact: artifactId } : {},
-      }, undefined, { reindex: false });
+        drefs: attachCollection(artifactId ? { sourceArtifact: artifactId } : {}, collectionDid),
+      }, undefined, { reindex: true });
       created.observations += 1;
       void i;
     }
-
-    await provider.rebuildIndexes();
 
     return {
       mode: "json",
@@ -491,6 +510,7 @@ async function ingestJsonExport(opts: {
       root,
       userMdPath: user.path || undefined,
       errors: opts.errors,
+      label: folderLabel,
     };
   }
 
@@ -536,6 +556,7 @@ async function ingestMarkdownExport(opts: {
   providerId: string;
   storeArtifact: boolean;
   errors: string[];
+  label?: string;
 }): Promise<KnowledgeIngestResult> {
   const planned: IngestExportResult = planIngestExport(opts.text, {
     sourceLabel: opts.filename,
@@ -563,6 +584,14 @@ async function ingestMarkdownExport(opts: {
     const root = defaultOipMemoryRoot(opts.profileId);
     const provider = new OipLocalMemoryProvider(root);
     const now = new Date().toISOString();
+    const folderLabel = opts.label?.trim() || undefined;
+    const collectionDid = await collectionHub(provider, {
+      label: folderLabel,
+      learnedAt: now,
+      filename: opts.filename,
+      sourceType: "knowledge_export_markdown",
+    });
+    if (collectionDid) created.entities += 1;
     let artifactId: string | undefined;
     let fileId: string | undefined;
     const mimeType = ingestMimeFromFilename(opts.filename);
@@ -571,7 +600,7 @@ async function ingestMarkdownExport(opts: {
         mimeType,
         originalFilename: opts.filename,
         name: opts.filename,
-        reindex: false,
+        reindex: true,
       });
       artifactId = artifact.id;
       const file = await provider.createRecord(
@@ -594,10 +623,10 @@ async function ingestMarkdownExport(opts: {
             source: artifactId,
             extractionMethod: "knowledge_file",
           },
-          drefs: { sourceArtifact: artifactId },
+          drefs: attachCollection({ sourceArtifact: artifactId }, collectionDid),
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       fileId = file.id;
       created.entities += 1;
@@ -621,10 +650,10 @@ async function ingestMarkdownExport(opts: {
             assertionType: "extracted",
             entityClass: "note",
           },
-          drefs: {
+          drefs: attachCollection({
             ...(artifactId ? { sourceArtifact: artifactId } : {}),
             ...(fileId ? { isPartOf: fileId } : {}),
-          },
+          }, collectionDid),
           learnedAt: now,
           provenance: {
             sourceType: "knowledge_export_markdown",
@@ -632,7 +661,7 @@ async function ingestMarkdownExport(opts: {
             source: artifactId,
             extractionMethod: "ingest-export-chunk",
           },
-        }, undefined, { reindex: false });
+        }, undefined, { reindex: true });
         created.observations += 1;
       } catch (e) {
         opts.errors.push(
@@ -640,8 +669,6 @@ async function ingestMarkdownExport(opts: {
         );
       }
     }
-
-    await provider.rebuildIndexes();
 
     return {
       mode: "markdown",
@@ -655,6 +682,7 @@ async function ingestMarkdownExport(opts: {
       root,
       userMdPath: user.path || undefined,
       errors: opts.errors,
+      label: folderLabel,
     };
   }
 
@@ -677,6 +705,36 @@ async function ingestMarkdownExport(opts: {
     userMdPath: user.path || undefined,
     errors: opts.errors,
   };
+}
+
+function attachCollection(
+  drefs: Record<string, unknown>,
+  collectionDid?: string,
+): Record<string, unknown> {
+  const isPartOf = partOfRefs(drefs.isPartOf as string | string[] | undefined, collectionDid);
+  if (!isPartOf) return drefs;
+  return { ...drefs, isPartOf };
+}
+
+async function collectionHub(
+  provider: OipLocalMemoryProvider,
+  opts: { label?: string; learnedAt: string; filename: string; sourceType: string },
+): Promise<string | undefined> {
+  const name = opts.label?.trim();
+  if (!name) return undefined;
+  const rec = await upsertNamedCollection(provider, {
+    name,
+    learnedAt: opts.learnedAt,
+    entityClass: "docs_folder",
+    provenance: {
+      sourceType: opts.sourceType,
+      extractionMethod: "label_hub",
+      folderLabel: name,
+      originalFilename: opts.filename,
+      learnedAt: opts.learnedAt,
+    },
+  });
+  return rec.id;
 }
 
 function buildMarkerPatch(

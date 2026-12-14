@@ -1,0 +1,19 @@
+[Unit]
+Description=Alfred Intelligence Box daemon
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=INTELLIGENCE_DAEMON_PORT=9097
+Environment=INTELLIGENCE_DAEMON_TOKEN=replace-me
+Environment=ALFRED_WORKSTATION_TOKEN=replace-me
+Environment=ALFRED_SERVER_ID=replace-me
+Environment=ALFRED_CLAIM_SECRET=replace-me
+Environment=INTELLIGENCE_MODELS_ROOT=/models
+Environment=LLAMA_SERVER_PATH=/usr/local/bin/llama-server
+ExecStart=/usr/bin/env pnpm --dir /opt/alfred intelligence-daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

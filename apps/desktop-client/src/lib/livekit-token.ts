@@ -1,12 +1,14 @@
 import {
   createLiveKitToken,
   dispatchLiveKitAgent,
-  isLiveVoiceStack,
   liveAgentName,
   mintLiveRoomName,
 } from "@alfred/livekit";
+import { currentVoiceStack } from "./voice-choice.js";
+import { wakeCascadeVoice } from "./cascade-wake.js";
 import { getDesktopIdentity, readPersistedIdentity } from "./cloud-connect.js";
 import { markRobotConversation } from "./robot-conversation.js";
+import { saveVoicePrelude } from "./voice-prelude.js";
 
 export type LiveKitTokenResponse = {
   url: string;
@@ -23,6 +25,7 @@ const IDENTITY_PREFIXES = {
   robot: "alfred-robot",
   web: "alfred-client",
   fitness: "alfred-fitness",
+  finance: "alfred-finance",
 } as const;
 
 export type LiveKitClientKind = keyof typeof IDENTITY_PREFIXES;
@@ -60,6 +63,9 @@ export function liveKitIdentityPrefix(client?: string | null): string {
     key === "alfred-fitness"
   ) {
     return IDENTITY_PREFIXES.fitness;
+  }
+  if (key === "finance" || key === "finance-web" || key === "finance-ios" || key === "alfred-finance") {
+    return IDENTITY_PREFIXES.finance;
   }
   return IDENTITY_PREFIXES.ios;
 }
@@ -115,8 +121,26 @@ async function desktopIdForRobotRoom(): Promise<string> {
   return persisted?.desktopClientId ?? "local";
 }
 
+/**
+ * Talk's LIVE button always opens GPT-Live, even when Settings → Voice is
+ * Low-latency or the Speech Engine. A normal Start follows the saved stack.
+ */
+export function tokenStackForRequest(
+  requested: string | null | undefined,
+  saved: "cascade" | "live" | "live2",
+): "cascade" | "live" | "live2" {
+  if ((requested ?? "").trim().toLowerCase() === "live") return "live";
+  return saved;
+}
+
 export async function mintLiveKitClientToken(
-  opts: { client?: string | null; join?: string | null; dispatch?: boolean | null } = {},
+  opts: {
+    client?: string | null;
+    join?: string | null;
+    dispatch?: boolean | null;
+    stack?: "live" | "cascade";
+    prelude?: { assistant: string; focus?: Record<string, unknown> } | null;
+  } = {},
 ): Promise<{ ok: true; body: LiveKitTokenResponse } | { ok: false; error: string; status: 500 }> {
   const identityPrefix = liveKitIdentityPrefix(opts.client);
   const apiKey = process.env.LIVEKIT_API_KEY;
@@ -130,7 +154,7 @@ export async function mintLiveKitClientToken(
     };
   }
 
-  const live = isLiveVoiceStack();
+  const live = opts.stack ? opts.stack === "live" : currentVoiceStack() === "live";
   const desktopClientId = await desktopIdForRobotRoom();
   const room = resolveLiveKitRoomName({
     live,
@@ -144,6 +168,9 @@ export async function mintLiveKitClientToken(
     live && shouldDispatchLiveAgent(opts.client, opts.dispatch) ? liveAgentName() : undefined;
   if (agentName && usesSharedRobotRoom(opts)) {
     markRobotConversation(true);
+  }
+  if (opts.prelude?.assistant) {
+    await saveVoicePrelude(room, opts.prelude);
   }
   try {
     const token = await createLiveKitToken({
@@ -175,6 +202,7 @@ export async function mintLiveKitClientToken(
       console.log(`[livekit-token] voiceStack=live room=${room} agent=skipped`);
     } else {
       console.log(`[livekit-token] voiceStack=cascade room=${room}`);
+      await wakeCascadeVoice();
     }
     return {
       ok: true,

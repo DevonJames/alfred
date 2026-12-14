@@ -4,6 +4,7 @@
 
 import { OpenAiResponsesLLMProvider } from "@alfred/provider-openai";
 import { Hono } from "hono";
+import { videosFromSchema } from "@alfred/memory";
 import {
   isConversationTurn,
   parseCategory,
@@ -13,6 +14,7 @@ import {
 import {
   loadMemoryGraph,
   loadMemoryRecordDetail,
+  readMemoryArtifactBytes,
   setTalkFocusFromNode,
   updateMemoryRecord,
 } from "../lib/memory-graph.js";
@@ -606,6 +608,29 @@ apiMemoryRouter.get("/graph", async (c) => {
   }
 });
 
+/** GET /api/memory/graph/artifact/:id — original file bytes for a graph node or artifact. */
+apiMemoryRouter.get("/graph/artifact/:id", async (c) => {
+  try {
+    const id = decodeURIComponent(c.req.param("id"));
+    const file = await readMemoryArtifactBytes(id, profileFromRequest(c));
+    if (!file) return c.json({ error: "not_found", message: `No file artifact ${id}` }, 404);
+    const safeName = file.filename.replace(/[\r\n"]/g, "");
+    return c.body(Uint8Array.from(file.bytes), 200, {
+      "Content-Type": file.mimeType,
+      "Content-Disposition": `inline; filename="${safeName}"`,
+      "Cache-Control": "private, max-age=3600",
+    });
+  } catch (err) {
+    return c.json(
+      {
+        error: "artifact_load_failed",
+        message: err instanceof Error ? err.message : String(err),
+      },
+      500,
+    );
+  }
+});
+
 /** GET /api/memory/graph/node/:id — record + neighbors for the graph detail sheet. */
 apiMemoryRouter.get("/graph/node/:id", async (c) => {
   try {
@@ -732,11 +757,18 @@ async function loadPhoneMemory(profileId: string, rawId: string) {
     artifactId = sourceArtifactIdFromRevision(recording);
   }
   const artifactRev = artifactId ? await memory.resolveRef(artifactId) : null;
-  const artifact = artifactRefFromRevision(artifactRev);
+  const artifacts = [];
+  const audio = artifactRefFromRevision(artifactRev);
+  if (audio) artifacts.push(audio);
+  for (const video of videosFromSchema(rev.schema as Record<string, unknown> | undefined)) {
+    const videoRev = await memory.resolveRef(video.artifactId);
+    const ref = artifactRefFromRevision(videoRev);
+    if (ref && !artifacts.some((item) => item.id === ref.id)) artifacts.push(ref);
+  }
 
   return revisionToPhoneMemory(rev, {
     related,
-    artifacts: artifact ? [artifact] : [],
+    artifacts,
   });
 }
 

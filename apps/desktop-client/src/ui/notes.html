@@ -95,17 +95,57 @@
       #status.ok { color: var(--mint); }
       .note-list { display: grid; gap: 0.65rem; }
       .note-card {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        gap: 0.75rem;
         border: 1px solid var(--line);
         background: rgba(8, 12, 18, 0.45);
         padding: 0.85rem 1rem;
-        cursor: pointer;
-        text-align: left;
         width: 100%;
+      }
+      .card-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+      .note-card.active { border-color: rgba(61, 255, 196, 0.35); }
+      .note-open {
+        appearance: none;
+        background: transparent;
+        border: 0;
         color: inherit;
         font: inherit;
+        text-align: left;
+        flex: 1;
+        cursor: pointer;
+        padding: 0;
       }
-      .note-card.active { border-color: rgba(61, 255, 196, 0.35); }
       .note-card h3 { margin: 0 0 0.25rem; font-size: 0.95rem; }
+      .pending-stills, .still-strip { display: flex; flex-wrap: wrap; gap: 0.55rem; }
+      .pending-still {
+        width: 5.5rem;
+        display: grid;
+        gap: 0.25rem;
+      }
+      .pending-still img {
+        width: 5.5rem;
+        height: 5.5rem;
+        object-fit: cover;
+        background: #0a121a;
+        border: 1px solid var(--line);
+      }
+      .pending-still span { color: var(--muted); font-size: 0.68rem; letter-spacing: 0.04em; text-transform: uppercase; }
+      .meter {
+        border: 1px solid var(--line);
+        padding: 0.75rem 0.9rem;
+        min-width: 8rem;
+      }
+      .meter strong { font-size: 1.4rem; font-variant-numeric: tabular-nums; }
+      .meter .phase { color: var(--muted); font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase; }
+      video#screen-preview {
+        width: 12rem;
+        max-height: 7rem;
+        background: #0a121a;
+        border: 1px solid var(--line);
+        object-fit: contain;
+      }
       .meta { color: var(--muted); font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase; }
       .boxes { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
       .box { border: 1px solid var(--line); background: rgba(10, 16, 22, 0.7); padding: 0.85rem 0.95rem; }
@@ -118,7 +158,39 @@
       }
       .box p, .box li { font-size: 0.82rem; line-height: 1.45; margin: 0 0 0.4rem; }
       .box ul { margin: 0; padding-left: 1.1rem; }
+      .box textarea, .box input[type="text"], .box select {
+        width: 100%;
+        background: #0a121a;
+        border: 1px solid var(--line);
+        color: var(--fg);
+        font: inherit;
+        font-size: 0.82rem;
+        line-height: 1.45;
+        padding: 0.45rem 0.55rem;
+        resize: vertical;
+      }
+      .box textarea { min-height: 6rem; }
+      .box .field-hint { color: var(--muted); font-size: 0.68rem; margin: 0.35rem 0 0; }
       .wide { grid-column: 1 / -1; }
+      .summary-tabs {
+        display: flex;
+        gap: 0.35rem;
+        margin: 0 0 0.75rem;
+        grid-column: 1 / -1;
+      }
+      .summary-tabs button {
+        appearance: none;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        padding: 0.35rem 0.7rem;
+        cursor: pointer;
+      }
+      .summary-tabs button.active {
+        color: var(--mint);
+        border-color: rgba(61, 255, 196, 0.35);
+      }
       .stills { display: grid; gap: 0.85rem; }
       .still {
         display: grid;
@@ -133,8 +205,26 @@
       }
       .still figcaption { color: var(--muted); font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; }
       .still .ocr { color: var(--fg); font-size: 0.78rem; white-space: pre-wrap; }
+      .still video {
+        width: 100%;
+        max-height: 22rem;
+        background: #0a121a;
+        border: 1px solid var(--line);
+      }
       audio { width: 100%; margin: 0.5rem 0 0; }
       .empty { color: var(--muted); font-size: 0.8rem; }
+      .live-transcript {
+        margin-top: 0.8rem;
+        min-height: 8rem;
+        max-height: 16rem;
+        overflow: auto;
+        border: 1px solid var(--line);
+        background: rgba(8, 12, 16, 0.45);
+        padding: 0.75rem 0.9rem;
+      }
+      .live-transcript p { margin: 0.35rem 0; white-space: pre-wrap; }
+      .live-transcript .partial { color: var(--muted); }
+      .live-transcript .aside-line { color: var(--warn); }
       @media (max-width: 720px) { .boxes { grid-template-columns: 1fr; } }
     </style>
   </head>
@@ -145,8 +235,12 @@
 
       <section>
         <h2>New recording</h2>
-        <p class="hint">Short notes transcribe immediately. Long recordings (tours, rentals, 60+ min) upload first, then the Mac splits them into 5-minute chunks so a 2-hour file does not hit the 25&nbsp;MB cloud STT limit.</p>
+        <p class="hint">Record live and screenshot slides as you go, or upload a recording after the meeting with photos. A rough transcript shows while you record. Say “Hey Alfred”, “Hi Alfred”, “Ok Alfred”, or start a sentence with “Alfred” to pause, ask him something, then go back to the meeting. The saved note uses the Mac’s transcript and includes that exchange. Short notes transcribe immediately. Long recordings upload first, then the Mac splits them so a 2-hour file does not hit the 25&nbsp;MB cloud STT limit.</p>
         <div class="row">
+          <div class="seg" id="capture-mode">
+            <button type="button" data-mode="record" class="active">Record</button>
+            <button type="button" data-mode="upload">Upload</button>
+          </div>
           <div class="seg" id="duration">
             <button type="button" data-mode="short" class="active">Short (&lt;60 min)</button>
             <button type="button" data-mode="long">Long (60+ min)</button>
@@ -168,9 +262,36 @@
             <input id="attendees" type="text" placeholder="Comma-separated names" />
           </label>
         </div>
-        <div class="row">
+        <div class="row" id="record-row">
+          <div class="meter" id="record-meter" hidden>
+            <strong id="record-timer">0:00</strong>
+            <div class="phase" id="record-phase">Ready</div>
+          </div>
+          <video id="screen-preview" hidden playsinline muted></video>
+          <button type="button" class="action primary" id="record-start">Start recording</button>
+          <button type="button" class="action" id="record-pause" hidden>Pause</button>
+          <button type="button" class="action" id="record-ask" hidden>Ask Alfred</button>
+          <button type="button" class="action" id="record-back" hidden>Back to the meeting</button>
+          <button type="button" class="action" id="record-screenshot" hidden>Screenshot</button>
+          <button type="button" class="action" id="record-photo" hidden>Add photo</button>
+          <button type="button" class="action primary" id="record-stop" hidden>Stop & send</button>
+        </div>
+        <div id="live-transcript" class="live-transcript" hidden>
+          <p class="empty" id="live-empty">Live transcript shows up here. It is only for the room — the Mac replaces it later.</p>
+          <div id="live-lines"></div>
+          <p class="partial" id="live-partial"></p>
+          <p class="hint" id="live-speech-note" hidden></p>
+        </div>
+        <div id="aside-audio"></div>
+        <div class="row" id="upload-row" hidden>
           <input id="file" type="file" accept="audio/*" />
+          <input id="photos" type="file" accept="image/*" multiple />
           <button type="button" class="action primary" id="upload">Upload</button>
+        </div>
+        <input id="live-photos" type="file" accept="image/*" multiple hidden />
+        <p class="hint" id="capture-hint">Screenshots grab the window or screen you share. They are timed to the recording.</p>
+        <div class="pending-stills" id="pending-stills"></div>
+        <div class="row">
           <span id="status"></span>
         </div>
       </section>
@@ -184,8 +305,15 @@
         <h2 id="detail-title">Note</h2>
         <p class="meta" id="detail-meta"></p>
         <audio id="player" controls></audio>
+        <audio id="brief-player" hidden></audio>
         <div class="row" style="margin-top: 0.8rem">
+          <button type="button" class="action primary" id="brief-me">Brief Me</button>
+          <button type="button" class="action" id="download-report">Download report</button>
+          <button type="button" class="action" id="edit-details">Edit details</button>
+          <button type="button" class="action primary" id="save-details" hidden>Save details</button>
+          <button type="button" class="action" id="cancel-edit" hidden>Cancel</button>
           <button type="button" class="action" id="retry-details">Retry details</button>
+          <button type="button" class="action" id="expand-details">Expand on summary and takeaways</button>
           <button type="button" class="action" id="retry-transcript">Retry transcript</button>
         </div>
         <div class="boxes" id="boxes"></div>
@@ -195,11 +323,339 @@
     <script src="/embed-bridge.js"></script>
     <script>
       const api = (path) => (typeof alfredUrl === "function" ? alfredUrl(path) : path);
+      function fetchApi(path, opts) {
+        return fetch(api(path), { credentials: "same-origin", ...(opts || {}) });
+      }
+      function ensureLivekit() {
+        if (window.LivekitClient?.Room) return Promise.resolve();
+        if (window.__alfredLivekitLoading) return window.__alfredLivekitLoading;
+        window.__alfredLivekitLoading = new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = api("/notes/vendor/livekit-client.umd.js");
+          script.onload = () => resolve();
+          script.onerror = () => reject(new Error("Voice client failed to load."));
+          document.head.appendChild(script);
+        });
+        return window.__alfredLivekitLoading;
+      }
       let durationMode = "short";
+      let captureMode = "record";
       let notes = [];
       let selectedId = null;
+      let selectedNote = null;
+      let summaryView = "brief";
+      let editing = false;
       let pollTimer = null;
       let listPoll = null;
+      let recordPhase = "idle";
+      let mediaRecorder = null;
+      let recordStream = null;
+      let recordChunks = [];
+      let recordMime = "audio/webm";
+      let recordStartedAt = null;
+      let recordPausedFor = 0;
+      let recordTick = null;
+      let displayStream = null;
+      let pendingStills = [];
+      let liveTranscript = "";
+      let livePartial = "";
+      let liveCommitted = [];
+      let wakeFrom = 0;
+      let liveAsides = [];
+      let asideLines = [];
+      let asideStartedAt = 0;
+      let asideOffset = 0;
+      let asideOpening = "";
+      let asideCaption = "";
+      let asideRoom = null;
+      let asideRoomName = "";
+      let asideConnected = false;
+      let speechRec = null;
+      let speechWanted = false;
+      const LIVE_CHUNK_BYTES = 256 * 1024;
+      const LIVE_SINGLE_MAX = 8 * 1024 * 1024;
+      const WAKE = /(?:^|[.!?]\s+|\n|(?:hey|hi|ok|okay|good morning|good afternoon|good evening)[, ]+)((?:hey|hi|ok|okay|good morning|good afternoon|good evening)[, ]+)?alfred\b(?!'s)\s*[:,]?\s*([^.\n!?]*)/i;
+
+      function findAlfredWake(buffer, fromIndex = 0) {
+        const slice = buffer.slice(Math.max(0, fromIndex));
+        const match = WAKE.exec(slice);
+        if (!match || match.index == null) return null;
+        const localStart = match.index;
+        const tail = (match[2] ?? "").trim();
+        const addressed = slice.slice(localStart, match.index + match[0].length).replace(/\s+/g, " ").trim();
+        const prompt = tail ? addressed : /^alfred\b/i.test(addressed) ? "Hey Alfred" : addressed;
+        return {
+          nextIndex: Math.max(0, fromIndex) + localStart + match[0].length,
+          prompt,
+        };
+      }
+      function clipMeetingContext(transcript, maxChars = 14000) {
+        const cleaned = transcript.replace(/\s+/g, " ").trim();
+        if (!cleaned) return "";
+        if (cleaned.length <= maxChars) return cleaned;
+        const tail = cleaned.slice(cleaned.length - maxChars);
+        const sentence = tail.search(/[.?!]\s+\S/);
+        const body = sentence >= 0 && sentence < 500 ? tail.slice(sentence + 2).trim() : tail.trim();
+        return body ? `…${body}` : "";
+      }
+      function meetingContextBeforeWake(transcript, prompt, maxChars = 14000) {
+        let source = transcript.replace(/\s+/g, " ").trim();
+        const cue = prompt.replace(/\s+/g, " ").trim();
+        if (cue) {
+          const at = source.toLowerCase().lastIndexOf(cue.toLowerCase());
+          if (at >= 0) source = source.slice(0, at).trim();
+        }
+        return clipMeetingContext(source, maxChars);
+      }
+      function formatAsideTranscript(lines) {
+        return lines
+          .map((line) => `${line.role === "you" ? "You" : "Alfred"}: ${line.text.trim()}`)
+          .filter((line) => !line.endsWith(":"))
+          .join("\n");
+      }
+      function renderLiveTranscript() {
+        const box = document.getElementById("live-transcript");
+        const active = recordPhase === "recording" || recordPhase === "paused" || recordPhase === "aside";
+        box.hidden = !active;
+        document.getElementById("live-empty").hidden = liveCommitted.length > 0 || Boolean(livePartial);
+        document.getElementById("live-lines").innerHTML = liveCommitted
+          .slice(-12)
+          .map((line) => `<p class="${line.startsWith("You:") || line.startsWith("Alfred:") ? "aside-line" : ""}">${escapeHtml(line)}</p>`)
+          .join("");
+        document.getElementById("live-partial").textContent = livePartial;
+        box.scrollTop = box.scrollHeight;
+      }
+      function setSpeechNote(message) {
+        const el = document.getElementById("live-speech-note");
+        el.hidden = !message;
+        el.textContent = message || "";
+      }
+      function resetLiveNote() {
+        liveTranscript = "";
+        livePartial = "";
+        liveCommitted = [];
+        wakeFrom = 0;
+        liveAsides = [];
+        asideLines = [];
+        asideCaption = "";
+        setSpeechNote("");
+        renderLiveTranscript();
+      }
+      function considerWake(buffer) {
+        if (recordPhase !== "recording") return;
+        const wake = findAlfredWake(buffer, wakeFrom);
+        if (!wake) return;
+        wakeFrom = wake.nextIndex;
+        liveTranscript = buffer;
+        livePartial = "";
+        void beginAside(wake.prompt);
+      }
+      function onSpeechResult(event) {
+        if (recordPhase !== "recording") return;
+        let finalChunk = "";
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const text = event.results[i][0]?.transcript ?? "";
+          if (event.results[i].isFinal) finalChunk += text;
+          else interim += text;
+        }
+        if (finalChunk.trim()) {
+          liveTranscript = `${liveTranscript} ${finalChunk}`.replace(/\s+/g, " ").trim();
+          livePartial = interim.trim();
+          liveCommitted.push(finalChunk.trim());
+          renderLiveTranscript();
+          considerWake(liveTranscript);
+          return;
+        }
+        livePartial = interim.trim();
+        renderLiveTranscript();
+        considerWake(`${liveTranscript} ${livePartial}`.trim());
+      }
+      function stopSpeech() {
+        speechWanted = false;
+        if (!speechRec) return;
+        try { speechRec.abort(); } catch { try { speechRec.stop(); } catch { /* not started */ } }
+      }
+      function startSpeech() {
+        const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!Ctor) {
+          setSpeechNote("This browser can't transcribe live. Recording still works — use Ask Alfred when you want him in the meeting.");
+          return;
+        }
+        if (!speechRec) {
+          speechRec = new Ctor();
+          speechRec.continuous = true;
+          speechRec.interimResults = true;
+          speechRec.lang = "en-US";
+          speechRec.onresult = onSpeechResult;
+          speechRec.onerror = (event) => {
+            if (event.error === "aborted" || event.error === "no-speech") return;
+            if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+              speechWanted = false;
+              setSpeechNote("Speech recognition is off. Recording still works — use Ask Alfred when you want him in the meeting.");
+            }
+          };
+          speechRec.onend = () => {
+            if (!speechWanted || recordPhase !== "recording") return;
+            try { speechRec.start(); } catch { /* already starting */ }
+          };
+        }
+        speechWanted = true;
+        try {
+          speechRec.start();
+          setSpeechNote("");
+        } catch (err) {
+          if (!/already started/i.test(String(err?.message || err))) {
+            setSpeechNote("Live captions aren't available. Recording still works — use Ask Alfred when you want him in the meeting.");
+          }
+        }
+      }
+      async function publishAsideControl(room, prompt, context) {
+        const body = {
+          v: 1,
+          channel: "alfred.control",
+          type: "text",
+          text: prompt,
+          speak: true,
+          atMs: Date.now(),
+        };
+        if (context) body.context = context;
+        const payload = new TextEncoder().encode(JSON.stringify(body));
+        await room.localParticipant.publishData(payload, { reliable: true, topic: "alfred.control" });
+      }
+      function onAsideUserFinal(text) {
+        const said = text.trim();
+        if (!said || said === asideOpening.trim()) return;
+        asideLines.push({ role: "you", text: said });
+        const recent = asideLines.map((line) => line.text);
+        fetch(api("/notes/aside-signoff"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: said, recent }),
+        })
+          .then((res) => res.json())
+          .then((data) => {
+            if (data.end && recordPhase === "aside") void finishAside();
+          })
+          .catch(() => undefined);
+      }
+      function onAsideCaption(msg) {
+        if (!msg || recordPhase !== "aside") return;
+        if (msg.type === "start") asideCaption = typeof msg.text === "string" ? msg.text : "";
+        if (msg.type === "reveal" && typeof msg.text === "string" && msg.text.length >= asideCaption.length) {
+          asideCaption = msg.text;
+        }
+        if (msg.type === "end") {
+          const spoken = asideCaption.trim();
+          asideCaption = "";
+          if (!spoken) return;
+          const last = asideLines[asideLines.length - 1];
+          if (last?.role === "alfred" && last.text === spoken) return;
+          asideLines.push({ role: "alfred", text: spoken });
+        }
+      }
+      async function beginAside(prompt) {
+        if (recordPhase !== "recording") return;
+        const fileOffset = recordElapsed();
+        recordPausedFor = fileOffset;
+        recordStartedAt = null;
+        recordPhase = "aside";
+        stopSpeech();
+        try {
+          if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.pause();
+        } catch { /* already paused */ }
+        asideStartedAt = Date.now();
+        asideOffset = fileOffset;
+        asideOpening = prompt;
+        asideLines = [{ role: "you", text: prompt }];
+        asideCaption = "";
+        setRecordUi();
+        renderLiveTranscript();
+        const context = meetingContextBeforeWake(liveTranscript, prompt);
+        try {
+          await ensureLivekit();
+          if (!window.LivekitClient?.Room) throw new Error("Voice client failed to load.");
+          const res = await fetch(api("/api/token"));
+          const payload = await res.json();
+          if (!res.ok) throw new Error(payload.error || "Couldn't open a voice session.");
+          if (payload.voiceStack !== "live" || !payload.url || !payload.token) {
+            throw new Error("Ask Alfred needs Realtime GPT-Live. Choose it in Settings → Voice.");
+          }
+          const { Room, RoomEvent, Track } = window.LivekitClient;
+          const room = new Room({
+            adaptiveStream: true,
+            dynacast: true,
+            audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+          });
+          asideRoom = room;
+          asideRoomName = payload.room || "";
+          asideConnected = false;
+          const audioHost = document.getElementById("aside-audio");
+          room.on(RoomEvent.TrackSubscribed, (track) => {
+            if (track.kind !== Track.Kind.Audio) return;
+            const el = track.attach();
+            el.autoplay = true;
+            audioHost.appendChild(el);
+            void el.play().catch(() => undefined);
+          });
+          room.on(RoomEvent.TrackUnsubscribed, (track) => {
+            track.detach().forEach((el) => el.remove());
+          });
+          room.on(RoomEvent.DataReceived, (data, _participant, _kind, topic) => {
+            let msg;
+            try { msg = JSON.parse(new TextDecoder().decode(data)); } catch { return; }
+            const channel = topic || msg.channel;
+            if (channel === "alfred.user" && msg.type === "final" && typeof msg.text === "string") onAsideUserFinal(msg.text);
+            if (channel === "alfred.caption") onAsideCaption(msg);
+          });
+          await room.connect(payload.url, payload.token);
+          asideConnected = true;
+          await room.localParticipant.setMicrophoneEnabled(true);
+          await publishAsideControl(room, prompt, context);
+          setStatus("Talking with Alfred");
+        } catch (err) {
+          setStatus(err.message || "Couldn't open a voice session. The recording is still paused.", "error");
+        }
+      }
+      async function finishAside() {
+        if (recordPhase !== "aside") return;
+        const transcript = formatAsideTranscript(asideLines);
+        const durationSeconds = Math.max(1, Math.round((Date.now() - asideStartedAt) / 1000));
+        if (transcript.trim() && asideConnected) {
+          liveAsides.push({
+            offsetSeconds: asideOffset,
+            audioFileOffsetSeconds: asideOffset,
+            durationSeconds,
+            transcript,
+          });
+          liveCommitted.push(transcript);
+        }
+        const room = asideRoom;
+        const roomName = asideRoomName;
+        asideRoom = null;
+        asideRoomName = "";
+        asideConnected = false;
+        document.getElementById("aside-audio").replaceChildren();
+        if (room) {
+          try { await room.disconnect(true); } catch { /* already gone */ }
+        }
+        if (roomName) {
+          fetch(api("/api/token/end"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId: roomName }),
+            keepalive: true,
+          }).catch(() => undefined);
+        }
+        if (mediaRecorder && mediaRecorder.state === "paused") {
+          try { mediaRecorder.resume(); } catch { /* recorder already stopped */ }
+        }
+        recordStartedAt = Date.now();
+        recordPhase = "recording";
+        setRecordUi();
+        renderLiveTranscript();
+        startSpeech();
+      }
 
       const statusEl = document.getElementById("status");
       function setStatus(msg, kind) {
@@ -211,6 +667,18 @@
         btn.addEventListener("click", () => {
           durationMode = btn.dataset.mode;
           document.querySelectorAll("#duration button").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+      document.querySelectorAll("#capture-mode button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (recordPhase !== "idle") return;
+          captureMode = btn.dataset.mode === "upload" ? "upload" : "record";
+          document.querySelectorAll("#capture-mode button").forEach((b) => b.classList.toggle("active", b === btn));
+          document.getElementById("record-row").hidden = captureMode !== "record";
+          document.getElementById("upload-row").hidden = captureMode !== "upload";
+          document.getElementById("capture-hint").textContent = captureMode === "record"
+            ? "Screenshots grab the window or screen you share. They are timed to the recording."
+            : "Photos attach at the start of the note — they are not timed to the recording.";
         });
       });
 
@@ -234,24 +702,332 @@
           el.innerHTML = `<p class="empty">No audio notes yet.</p>`;
           return;
         }
-        el.innerHTML = notes.map((n) => `
-          <button type="button" class="note-card ${n.id === selectedId ? "active" : ""}" data-id="${escapeHtml(n.id)}">
-            <h3>${escapeHtml(n.title)}</h3>
-            <div class="meta">${escapeHtml(n.template)}${n.location ? ` · ${escapeHtml(n.location)}` : ""} · ${escapeHtml(n.processingStatus)}${
-              n.processingStatus === "processing" && n.job
-                ? ` · ${escapeHtml(n.job.message)} (${n.job.progress}%)`
-                : ""
-            } · ${escapeHtml(new Date(n.createdAt).toLocaleString())}</div>
-          </button>
-        `).join("");
-        el.querySelectorAll(".note-card").forEach((btn) => {
+        el.innerHTML = notes.map((n) => {
+          const finished = n.processingStatus === "completed";
+          const canBrief = finished && Boolean((n.summary || "").trim() || (n.takeaways || []).length);
+          return `
+          <article class="note-card ${n.id === selectedId ? "active" : ""}">
+            <button type="button" class="note-open" data-id="${escapeHtml(n.id)}">
+              <h3>${escapeHtml(n.title)}</h3>
+              <div class="meta">${escapeHtml(n.template)}${n.location ? ` · ${escapeHtml(n.location)}` : ""} · ${escapeHtml(n.processingStatus)}${
+                n.processingStatus === "processing" && n.job
+                  ? ` · ${escapeHtml(n.job.message)} (${n.job.progress}%)`
+                  : ""
+              } · ${escapeHtml(new Date(n.createdAt).toLocaleString())}</div>
+            </button>
+            <div class="card-actions">
+              <button type="button" class="action brief-card" data-id="${escapeHtml(n.id)}" ${canBrief ? "" : "disabled"}>Brief Me</button>
+              <button type="button" class="action report-card" data-id="${escapeHtml(n.id)}" ${finished ? "" : "disabled"}>Download report</button>
+            </div>
+          </article>`;
+        }).join("");
+        el.querySelectorAll(".note-open").forEach((btn) => {
           btn.addEventListener("click", () => selectNote(btn.dataset.id));
         });
+        el.querySelectorAll(".brief-card").forEach((btn) => {
+          btn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            playBrief(btn.dataset.id);
+          });
+        });
+        el.querySelectorAll(".report-card").forEach((btn) => {
+          btn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            downloadReport(btn.dataset.id, "brief");
+          });
+        });
+      }
+
+      function actionLines(items) {
+        return (items || []).map((s) => {
+          const parts = [s.text];
+          if (s.assignee) parts.push(s.assignee);
+          if (s.dueDate) parts.push(s.dueDate);
+          return parts.join(" | ");
+        }).join("\n");
+      }
+      function parseActionLines(text) {
+        return String(text || "")
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const [text, assignee, dueDate] = line.split("|").map((part) => part.trim());
+            return { text, assignee: assignee || undefined, dueDate: dueDate || undefined };
+          })
+          .filter((item) => item.text);
+      }
+      function lineList(items) {
+        return (items || []).join("\n");
+      }
+      function parseLines(text) {
+        return String(text || "").split("\n").map((line) => line.trim()).filter(Boolean);
+      }
+
+      let recordedSeconds = 0;
+      function recordElapsed() {
+        if (recordPhase === "idle") return recordedSeconds;
+        const running = recordStartedAt ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
+        return recordPausedFor + (recordPhase === "recording" ? running : 0);
+      }
+      function renderPendingStills() {
+        const el = document.getElementById("pending-stills");
+        if (!pendingStills.length) {
+          el.innerHTML = "";
+          return;
+        }
+        el.innerHTML = pendingStills.map((still, index) => `
+          <figure class="pending-still">
+            <img src="${still.preview}" alt="${escapeHtml(still.filename)}" />
+            <span>${still.offsetSeconds ? formatOffset(still.offsetSeconds) : "Start"}</span>
+            <button type="button" class="action" data-remove-still="${index}">Remove</button>
+          </figure>
+        `).join("");
+        el.querySelectorAll("[data-remove-still]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            pendingStills.splice(Number(btn.dataset.removeStill), 1);
+            renderPendingStills();
+          });
+        });
+      }
+      function setRecordUi() {
+        const busy = recordPhase === "recording" || recordPhase === "paused" || recordPhase === "aside";
+        const meeting = recordPhase === "recording" || recordPhase === "paused";
+        document.getElementById("record-meter").hidden = !busy;
+        document.getElementById("record-start").hidden = busy;
+        document.getElementById("record-pause").hidden = !meeting;
+        document.getElementById("record-pause").textContent = recordPhase === "paused" ? "Resume" : "Pause";
+        document.getElementById("record-ask").hidden = recordPhase !== "recording";
+        document.getElementById("record-back").hidden = recordPhase !== "aside";
+        document.getElementById("record-screenshot").hidden = !meeting;
+        document.getElementById("record-photo").hidden = !meeting;
+        document.getElementById("record-stop").hidden = !busy;
+        document.getElementById("record-phase").textContent =
+          recordPhase === "aside" ? "Talking with Alfred" : recordPhase === "paused" ? "Paused" : recordPhase === "recording" ? "Recording" : "Ready";
+        document.getElementById("record-timer").textContent = formatOffset(recordElapsed());
+        document.querySelectorAll("#capture-mode button").forEach((btn) => {
+          btn.disabled = busy;
+        });
+        renderLiveTranscript();
+      }
+      function stopDisplayShare() {
+        displayStream?.getTracks().forEach((track) => track.stop());
+        displayStream = null;
+        const preview = document.getElementById("screen-preview");
+        preview.srcObject = null;
+        preview.hidden = true;
+      }
+      function stopMic() {
+        recordStream?.getTracks().forEach((track) => track.stop());
+        recordStream = null;
+        if (recordTick) {
+          clearInterval(recordTick);
+          recordTick = null;
+        }
+      }
+      async function fileToStill(file, offsetSeconds) {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("Couldn't read that photo."));
+          reader.readAsDataURL(file);
+        });
+        const comma = dataUrl.indexOf(",");
+        return {
+          preview: dataUrl,
+          base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+          mimeType: file.type || "image/jpeg",
+          filename: file.name || `note-still-${Date.now()}.jpg`,
+          offsetSeconds,
+        };
+      }
+      async function attachStills(noteId, stills) {
+        for (const still of stills) {
+          const res = await fetch(api(`/notes/${encodeURIComponent(noteId)}/photos`), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              image: still.base64,
+              filename: still.filename,
+              mimeType: still.mimeType,
+              offsetSeconds: still.offsetSeconds || 0,
+            }),
+          });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.error || "Couldn't attach a photo.");
+          }
+        }
+      }
+      function blobToBase64(blob) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const text = String(reader.result || "");
+            const comma = text.indexOf(",");
+            resolve(comma >= 0 ? text.slice(comma + 1) : text);
+          };
+          reader.onerror = () => reject(reader.error || new Error("Couldn't read the recording."));
+          reader.readAsDataURL(blob);
+        });
+      }
+      async function uploadNoteInChunks(blob, filename, mimeType, meta) {
+        const createdRes = await fetch(api("/notes/uploads"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            filename,
+            mimeType,
+            byteLength: blob.size,
+            title: document.getElementById("title").value.trim() || undefined,
+            template: document.getElementById("template").value,
+            attendees: document.getElementById("attendees").value.trim() || undefined,
+            durationSeconds: meta.elapsed || undefined,
+            expectedAsides: meta.expectedAsides || undefined,
+          }),
+        });
+        const created = await createdRes.json();
+        if (!createdRes.ok) throw new Error(created.error || "Couldn't start the upload.");
+        const upload = created.upload;
+        const chunkSize = upload.chunkSize || LIVE_CHUNK_BYTES;
+        for (let index = 0; index < upload.totalChunks; index += 1) {
+          const slice = blob.slice(index * chunkSize, Math.min(blob.size, (index + 1) * chunkSize));
+          const data64 = await blobToBase64(slice);
+          const put = await fetch(api(`/notes/uploads/${encodeURIComponent(upload.id)}/chunks/${index}`), {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ data: data64 }),
+          });
+          if (!put.ok) {
+            const err = await put.json().catch(() => ({}));
+            throw new Error(err.error || "Upload chunk failed.");
+          }
+        }
+        const doneRes = await fetch(api(`/notes/uploads/${encodeURIComponent(upload.id)}/complete`), { method: "POST" });
+        const done = await doneRes.json();
+        if (!doneRes.ok && doneRes.status !== 202) throw new Error(done.error || "Couldn't finish the upload.");
+        return {
+          noteId: done.note?.id || done.upload?.noteId || done.job?.noteId,
+          data: { job: done.job || done.note?.job || null },
+        };
+      }
+      async function submitAudioBlob(blob, filename, mimeType) {
+        const form = new FormData();
+        form.append("audio", blob, filename);
+        form.append("template", document.getElementById("template").value);
+        const title = document.getElementById("title").value.trim();
+        if (title) form.append("title", title);
+        const attendees = document.getElementById("attendees").value.trim();
+        if (attendees) form.append("attendees", attendees);
+        const elapsed = recordElapsed();
+        if (elapsed > 0) form.append("durationSeconds", String(elapsed));
+        const asides = liveAsides.slice();
+        const expectedAsides = asides.length;
+        if (expectedAsides) form.append("expectedAsides", String(expectedAsides));
+        const long = durationMode === "long" || elapsed >= 50 * 60 || expectedAsides > 0;
+        setStatus(long ? "Uploading…" : "Transcribing…");
+        let noteId;
+        let data;
+        if (blob.size > LIVE_SINGLE_MAX) {
+          const uploaded = await uploadNoteInChunks(blob, filename, mimeType, {
+            elapsed,
+            expectedAsides,
+          });
+          noteId = uploaded.noteId;
+          data = uploaded.data;
+        } else {
+          const path = long ? "/notes/from-audio-async" : "/notes/from-audio";
+          const res = await fetch(api(path), { method: "POST", body: form });
+          data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Upload failed");
+          noteId = data.note?.id || data.job?.noteId;
+        }
+        if (noteId && asides.length) {
+          setStatus("Sending the Alfred aside…");
+          const asideRes = await fetch(api(`/notes/${encodeURIComponent(noteId)}/asides`), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ asides }),
+          });
+          const asideData = await asideRes.json().catch(() => ({}));
+          if (!asideRes.ok) throw new Error(asideData.error || "Couldn't attach the Alfred aside.");
+          liveAsides = [];
+        }
+        if (noteId && pendingStills.length) {
+          setStatus("Sending pictures…");
+          await attachStills(noteId, pendingStills);
+          pendingStills = [];
+          renderPendingStills();
+        }
+        if (data.job) {
+          selectedId = noteId;
+          setStatus("Processing in the background…");
+          await loadNotes();
+          pollJob(data.job.id);
+          return;
+        }
+        setStatus("Ready", "ok");
+        await loadNotes();
+        if (noteId) selectNote(noteId);
+      }
+      async function downloadReport(noteId, view = "brief") {
+        if (!noteId) return;
+        setStatus("Preparing report…");
+        const res = await fetch(api(`/notes/${encodeURIComponent(noteId)}/report?view=${encodeURIComponent(view)}`));
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setStatus(data.error || data.message || `Download failed (${res.status})`, "error");
+          return;
+        }
+        const markdown = await res.text();
+        const disposition = res.headers.get("Content-Disposition") || "";
+        const quoted = disposition.match(new RegExp("filename=\"([^\"]+)\""));
+        const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+        const filename = encoded
+          ? decodeURIComponent(encoded[1])
+          : quoted?.[1] || "meeting report.md";
+        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        setStatus("Report downloaded", "ok");
+      }
+      async function playBrief(noteId, view = "brief") {
+        if (!noteId) return;
+        setStatus("Writing a spoken briefing…");
+        const res = await fetch(api(`/notes/${encodeURIComponent(noteId)}/brief-me`), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ view }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setStatus(data.error || data.message || `Brief Me failed (${res.status})`, "error");
+          return;
+        }
+        selectedId = noteId;
+        renderList();
+        const player = document.getElementById("brief-player");
+        player.src = api(`/notes/${encodeURIComponent(noteId)}/brief-me/audio?hash=${encodeURIComponent(data.brief.hash)}`);
+        try {
+          await player.play();
+          setStatus("Playing briefing", "ok");
+        } catch (err) {
+          setStatus(err.message || "Couldn't play the briefing.", "error");
+        }
       }
 
       function renderDetail(note) {
         const wrap = document.getElementById("detail-wrap");
         wrap.hidden = !note;
+        selectedNote = note || null;
         if (!note) return;
         document.getElementById("detail-title").textContent = note.title;
         document.getElementById("detail-meta").textContent =
@@ -268,17 +1044,95 @@
           const extra = [s.assignee && `→ ${s.assignee}`, s.dueDate && s.dueDate].filter(Boolean).join("  ");
           return extra ? `${s.text}  ${extra}` : s.text;
         });
+        const hasExpanded = Boolean((note.expandedSummary || "").trim() || (note.expandedTakeaways || []).length);
+        const canExpand = Boolean((note.transcript || "").trim() && ((note.summary || "").trim() || (note.takeaways || []).length));
+        if (!hasExpanded) summaryView = "brief";
+        const showExpanded = hasExpanded && summaryView === "expanded";
+        const summaryText = showExpanded ? note.expandedSummary : note.summary;
+        const takeaways = showExpanded ? (note.expandedTakeaways || []) : (note.takeaways || []);
+        const tabs = hasExpanded
+          ? `<div class="summary-tabs" id="summary-tabs">
+              <button type="button" data-view="brief" class="${summaryView === "brief" ? "active" : ""}">Brief</button>
+              <button type="button" data-view="expanded" class="${summaryView === "expanded" ? "active" : ""}">Expanded</button>
+            </div>`
+          : "";
+        const finished = note.processingStatus === "completed";
+        const canBrief = finished && Boolean((note.summary || "").trim() || (note.takeaways || []).length);
+        const expandBtn = document.getElementById("expand-details");
+        expandBtn.textContent = hasExpanded
+          ? "Regenerate expanded summary"
+          : "Expand on summary and takeaways";
+        expandBtn.disabled = !canExpand || editing;
+        document.getElementById("brief-me").hidden = !canBrief;
+        document.getElementById("brief-me").disabled = editing;
+        document.getElementById("download-report").hidden = !finished;
+        document.getElementById("download-report").disabled = editing;
+        document.getElementById("edit-details").hidden = !finished || editing;
+        document.getElementById("save-details").hidden = !editing;
+        document.getElementById("cancel-edit").hidden = !editing;
+        document.getElementById("retry-details").disabled = editing;
+        document.getElementById("retry-transcript").disabled = editing;
+        const summaryBox = editing
+          ? `<textarea id="edit-summary">${escapeHtml(summaryText || "")}</textarea>`
+          : summaryText ? `<p>${escapeHtml(summaryText)}</p>` : `<p class="empty">No summary yet.</p>`;
+        const takeawayBox = editing
+          ? `<textarea id="edit-takeaways">${escapeHtml(lineList(takeaways))}</textarea><p class="field-hint">One takeaway per line.</p>`
+          : listItems(takeaways, "None");
+        const actionBox = editing
+          ? `<textarea id="edit-actions">${escapeHtml(actionLines(note.nextSteps))}</textarea><p class="field-hint">One per line. Optional: task | name | YYYY-MM-DD</p>`
+          : listItems(nextSteps, "None");
+        const questionBox = editing
+          ? `<textarea id="edit-questions">${escapeHtml(lineList(note.openQuestions))}</textarea><p class="field-hint">One question per line.</p>`
+          : listItems(note.openQuestions, "None");
+        const placeBox = editing
+          ? `<input id="edit-location" type="text" value="${escapeHtml(note.location || "")}" />`
+          : note.location ? `<p>${escapeHtml(note.location)}</p>` : `<p class="empty">None</p>`;
+        const attendeesBox = editing
+          ? `<input id="edit-attendees" type="text" value="${escapeHtml((note.attendees || []).map((a) => a.name || a).join(", "))}" /><p class="field-hint">Comma-separated. Remove anyone the transcript guessed wrong.</p>`
+          : listItems((note.attendees || []).map((a) => a.name || a), "None");
+        const titleBox = editing
+          ? box("Title", `<input id="edit-title" type="text" value="${escapeHtml(note.title || "")}" />`)
+          : "";
+        const type = ["meeting", "brainstorm", "checkin", "freeform"].includes(note.template)
+          ? note.template
+          : "freeform";
+        const typeBox = editing
+          ? box(
+              "Type",
+              `<select id="edit-template">
+                <option value="meeting"${type === "meeting" ? " selected" : ""}>Meeting</option>
+                <option value="brainstorm"${type === "brainstorm" ? " selected" : ""}>Brainstorm</option>
+                <option value="checkin"${type === "checkin" ? " selected" : ""}>Check-in</option>
+                <option value="freeform"${type === "freeform" ? " selected" : ""}>Freeform</option>
+              </select>`,
+            )
+          : "";
         document.getElementById("boxes").innerHTML =
-          box("Summary", note.summary ? `<p>${escapeHtml(note.summary)}</p>` : `<p class="empty">No summary yet.</p>`) +
-          box("Key Takeaways", listItems(note.takeaways, "None")) +
-          box("Action Items", listItems(nextSteps, "None")) +
-          box("Open Questions", listItems(note.openQuestions, "None")) +
-          box("Place", note.location ? `<p>${escapeHtml(note.location)}</p>` : `<p class="empty">None</p>`) +
-          box("Attendees", listItems((note.attendees || []).map((a) => a.name || a), "None")) +
+          tabs +
+          titleBox +
+          typeBox +
+          box("Summary", summaryBox) +
+          box("Key Takeaways", takeawayBox) +
+          box("Action Items", actionBox) +
+          box("Open Questions", questionBox) +
+          box("Place", placeBox) +
+          box("Attendees", attendeesBox) +
           stillsBox(note) +
+          videosBox(note) +
           `<article class="box wide"><h4>Transcript</h4>${
             note.transcript ? `<p>${escapeHtml(note.transcript)}</p>` : `<p class="empty">No transcript yet.</p>`
           }</article>`;
+        document.getElementById("summary-tabs")?.querySelectorAll("button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (editing) return;
+            summaryView = btn.dataset.view === "expanded" ? "expanded" : "brief";
+            renderDetail(note);
+          });
+        });
+        document.getElementById("detail-add-photos")?.addEventListener("click", () => {
+          document.getElementById("live-photos").dataset.target = "detail";
+          document.getElementById("live-photos").click();
+        });
       }
 
       function formatOffset(seconds) {
@@ -290,7 +1144,6 @@
 
       function stillsBox(note) {
         const photos = note.photos || [];
-        if (!photos.length) return "";
         const figures = photos.map((photo) => {
           const analysis = photo.analysis || {};
           const status = photo.analysisStatus === "completed"
@@ -307,21 +1160,37 @@
             ${ocr}
           </figure>`;
         }).join("");
-        return `<article class="box wide"><h4>Stills</h4><div class="stills">${figures}</div></article>`;
+        return `<article class="box wide"><h4>Stills</h4>
+          <div class="row"><button type="button" class="action" id="detail-add-photos">Add photos</button></div>
+          <p class="field-hint">Photos added here attach at the start of the note.</p>
+          ${figures ? `<div class="stills">${figures}</div>` : `<p class="empty">None yet.</p>`}
+        </article>`;
+      }
+
+      function videosBox(note) {
+        const videos = note.videos || [];
+        if (!videos.length) return "";
+        const figures = videos.map((video) => {
+          const duration = video.durationSeconds ? ` · ${formatOffset(video.durationSeconds)}` : "";
+          return `<figure class="still">
+            <video controls src="${api(`/notes/${encodeURIComponent(note.id)}/videos/${encodeURIComponent(video.id)}`)}"></video>
+            <figcaption>Video at ${escapeHtml(formatOffset(video.offsetSeconds))}${escapeHtml(duration)}</figcaption>
+          </figure>`;
+        }).join("");
+        return `<article class="box wide"><h4>Videos</h4><div class="stills">${figures}</div></article>`;
       }
 
       async function loadNotes() {
-        const res = await fetch(api("/notes/list"));
-        const data = await res.json();
-        notes = data.notes || [];
+        const res = await fetchApi("/notes/list");
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Couldn't load notes (${res.status})`);
+        if (!Array.isArray(data.notes)) throw new Error("Notes list was not returned.");
+        notes = data.notes;
         renderList();
-        if (selectedId) {
-          const current = notes.find((n) => n.id === selectedId);
-          if (current) renderDetail(current);
-        }
         const busy = notes.some((n) =>
           n.processingStatus === "processing" ||
-          (n.photos || []).some((p) => p.analysisStatus === "pending")
+          (n.photos || []).some((p) => p.analysisStatus === "pending") ||
+          ((n.expectedVideos || 0) > (n.videos || []).length)
         );
         if (busy && !listPoll) {
           listPoll = setInterval(() => { loadNotes().catch(() => {}); }, 4000);
@@ -332,8 +1201,15 @@
         }
       }
 
+      loadNotes().catch((err) => {
+        const el = document.getElementById("list");
+        if (el) el.innerHTML = `<p class="empty">${escapeHtml(err.message || String(err))}</p>`;
+        setStatus(err.message || String(err), "error");
+      });
+
       async function selectNote(id) {
         selectedId = id;
+        editing = false;
         const res = await fetch(api(`/notes/${encodeURIComponent(id)}`));
         const data = await res.json();
         renderList();
@@ -363,30 +1239,12 @@
           setStatus("Choose an audio file first.", "error");
           return;
         }
-        const form = new FormData();
-        form.append("audio", file);
-        form.append("template", document.getElementById("template").value);
-        const title = document.getElementById("title").value.trim();
-        if (title) form.append("title", title);
-        const attendees = document.getElementById("attendees").value.trim();
-        if (attendees) form.append("attendees", attendees);
-        setStatus(durationMode === "short" ? "Transcribing…" : "Uploading…");
-        const path = durationMode === "short" ? "/notes/from-audio" : "/notes/from-audio-async";
-        const res = await fetch(api(path), { method: "POST", body: form });
-        const data = await res.json();
-        if (!res.ok) {
-          setStatus(data.error || "Upload failed", "error");
-          return;
-        }
-        if (data.job) {
-          selectedId = data.note?.id;
-          setStatus("Processing in the background…");
-          await loadNotes();
-          pollJob(data.job.id);
-        } else {
-          setStatus("Ready", "ok");
-          await loadNotes();
-          if (data.note?.id) selectNote(data.note.id);
+        try {
+          await submitAudioBlob(file, file.name || "recording.m4a", file.type || "audio/mp4");
+          document.getElementById("file").value = "";
+          document.getElementById("photos").value = "";
+        } catch (err) {
+          setStatus(err.message || String(err), "error");
         }
       });
 
@@ -401,6 +1259,23 @@
         renderDetail(data.note);
       });
 
+      document.getElementById("expand-details").addEventListener("click", async () => {
+        if (!selectedId) return;
+        const btn = document.getElementById("expand-details");
+        btn.disabled = true;
+        setStatus("Writing a longer summary…");
+        const res = await fetch(api(`/notes/${encodeURIComponent(selectedId)}/expand-details`), { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          btn.disabled = false;
+          return setStatus(data.error || "Expand failed", "error");
+        }
+        summaryView = "expanded";
+        setStatus("Expanded", "ok");
+        await loadNotes();
+        renderDetail(data.note);
+      });
+
       document.getElementById("retry-transcript").addEventListener("click", async () => {
         if (!selectedId) return;
         setStatus("Re-transcribing…");
@@ -410,7 +1285,246 @@
         pollJob(data.job.id);
       });
 
-      loadNotes().catch((err) => setStatus(err.message || String(err), "error"));
+      document.getElementById("edit-details").addEventListener("click", () => {
+        if (!selectedNote) return;
+        editing = true;
+        renderDetail(selectedNote);
+      });
+
+      document.getElementById("cancel-edit").addEventListener("click", () => {
+        editing = false;
+        if (selectedNote) renderDetail(selectedNote);
+      });
+
+      document.getElementById("save-details").addEventListener("click", async () => {
+        if (!selectedId || !selectedNote) return;
+        const showExpanded = Boolean((selectedNote.expandedSummary || "").trim() || (selectedNote.expandedTakeaways || []).length) && summaryView === "expanded";
+        const body = {
+          title: document.getElementById("edit-title")?.value.trim() || selectedNote.title,
+          template: document.getElementById("edit-template")?.value || selectedNote.template,
+          nextSteps: parseActionLines(document.getElementById("edit-actions")?.value),
+          openQuestions: parseLines(document.getElementById("edit-questions")?.value),
+          attendees: document.getElementById("edit-attendees")?.value || "",
+          location: document.getElementById("edit-location")?.value.trim() || "",
+        };
+        if (showExpanded) {
+          body.expandedSummary = document.getElementById("edit-summary")?.value || "";
+          body.expandedTakeaways = parseLines(document.getElementById("edit-takeaways")?.value);
+        } else {
+          body.summary = document.getElementById("edit-summary")?.value || "";
+          body.takeaways = parseLines(document.getElementById("edit-takeaways")?.value);
+        }
+        setStatus("Saving…");
+        const payload = JSON.stringify(body);
+        const saveOnce = () =>
+          fetch(api(`/notes/${encodeURIComponent(selectedId)}`), {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: payload,
+          });
+        let res = await saveOnce();
+        let data = await res.json().catch(() => ({}));
+        const relayGone = data.error === "server_offline" || data.error === "relay_timeout";
+        if (!res.ok && relayGone) {
+          setStatus("Desktop relay dropped — retrying…");
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          res = await saveOnce();
+          data = await res.json().catch(() => ({}));
+        }
+        if (!res.ok) {
+          const error = data.error === "server_offline"
+            ? "Desktop isn't reachable via cloud right now. Save on the Mac (localhost:3000) or wait for the relay to reconnect."
+            : data.error === "relay_timeout"
+              ? "Save timed out reaching the desktop. Try again — this is not a full index rebuild."
+              : data.error || "Save failed";
+          return setStatus(error, "error");
+        }
+        editing = false;
+        setStatus("Saved", "ok");
+        renderDetail({
+          ...selectedNote,
+          ...data.note,
+          transcript: data.note.transcript || selectedNote.transcript,
+        });
+        loadNotes().catch(() => {});
+      });
+
+      document.getElementById("brief-me").addEventListener("click", async () => {
+        if (!selectedId) return;
+        const btn = document.getElementById("brief-me");
+        btn.disabled = true;
+        await playBrief(selectedId, summaryView);
+        btn.disabled = false;
+      });
+
+      document.getElementById("download-report").addEventListener("click", async () => {
+        if (!selectedId) return;
+        const btn = document.getElementById("download-report");
+        btn.disabled = true;
+        await downloadReport(selectedId, summaryView);
+        btn.disabled = false;
+      });
+
+      document.getElementById("record-start").addEventListener("click", async () => {
+        try {
+          recordStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          recordChunks = [];
+          recordMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+            ? "audio/webm;codecs=opus"
+            : MediaRecorder.isTypeSupported("audio/mp4")
+              ? "audio/mp4"
+              : "";
+          mediaRecorder = recordMime ? new MediaRecorder(recordStream, { mimeType: recordMime }) : new MediaRecorder(recordStream);
+          recordMime = mediaRecorder.mimeType || recordMime || "audio/webm";
+          mediaRecorder.ondataavailable = (event) => {
+            if (event.data && event.data.size) recordChunks.push(event.data);
+          };
+          mediaRecorder.start(1000);
+          recordPausedFor = 0;
+          recordedSeconds = 0;
+          recordStartedAt = Date.now();
+          recordPhase = "recording";
+          resetLiveNote();
+          startSpeech();
+          recordTick = setInterval(() => {
+            document.getElementById("record-timer").textContent = formatOffset(recordElapsed());
+          }, 500);
+          setRecordUi();
+          setStatus("Recording");
+        } catch (err) {
+          setStatus(err.message || "Couldn't start the microphone.", "error");
+        }
+      });
+
+      document.getElementById("record-pause").addEventListener("click", () => {
+        if (!mediaRecorder) return;
+        if (recordPhase === "aside") return;
+        if (recordPhase === "paused") {
+          mediaRecorder.resume();
+          recordStartedAt = Date.now();
+          recordPhase = "recording";
+          startSpeech();
+        } else {
+          stopSpeech();
+          recordPausedFor = recordElapsed();
+          recordStartedAt = null;
+          mediaRecorder.pause();
+          recordPhase = "paused";
+        }
+        setRecordUi();
+      });
+
+      document.getElementById("record-screenshot").addEventListener("click", async () => {
+        try {
+          if (!displayStream) {
+            displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+            const preview = document.getElementById("screen-preview");
+            preview.srcObject = displayStream;
+            preview.hidden = false;
+            await preview.play();
+            displayStream.getVideoTracks()[0]?.addEventListener("ended", () => stopDisplayShare());
+          }
+          const preview = document.getElementById("screen-preview");
+          if (!preview.videoWidth) {
+            setStatus("Wait a moment for the shared screen, then screenshot again.", "error");
+            return;
+          }
+          const maxW = 1600;
+          const scale = Math.min(1, maxW / preview.videoWidth);
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(preview.videoWidth * scale));
+          canvas.height = Math.max(1, Math.round(preview.videoHeight * scale));
+          canvas.getContext("2d").drawImage(preview, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+          const comma = dataUrl.indexOf(",");
+          pendingStills.push({
+            preview: dataUrl,
+            base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+            mimeType: "image/jpeg",
+            filename: `screenshot-${Date.now()}.jpg`,
+            offsetSeconds: recordElapsed(),
+          });
+          renderPendingStills();
+          setStatus(`Screenshot at ${formatOffset(recordElapsed())}`, "ok");
+        } catch (err) {
+          setStatus(err.message || "Couldn't capture that screenshot.", "error");
+        }
+      });
+
+      document.getElementById("record-photo").addEventListener("click", () => {
+        document.getElementById("live-photos").dataset.target = "live";
+        document.getElementById("live-photos").click();
+      });
+
+      document.getElementById("live-photos").addEventListener("change", async (event) => {
+        const input = event.target;
+        const files = Array.from(input.files || []);
+        const target = input.dataset.target;
+        input.value = "";
+        input.dataset.target = "";
+        try {
+          if (target === "detail") {
+            if (!selectedId) return;
+            setStatus("Sending pictures…");
+            const stills = [];
+            for (const file of files) stills.push(await fileToStill(file, 0));
+            await attachStills(selectedId, stills);
+            setStatus("Photos attached", "ok");
+            await selectNote(selectedId);
+            return;
+          }
+          const offset = recordPhase === "idle" ? 0 : recordElapsed();
+          for (const file of files) pendingStills.push(await fileToStill(file, offset));
+          renderPendingStills();
+        } catch (err) {
+          setStatus(err.message || "Couldn't attach those photos.", "error");
+        }
+      });
+
+      document.getElementById("photos").addEventListener("change", async (event) => {
+        try {
+          for (const file of Array.from(event.target.files || [])) {
+            pendingStills.push(await fileToStill(file, 0));
+          }
+          renderPendingStills();
+        } catch (err) {
+          setStatus(err.message || "Couldn't attach those photos.", "error");
+        }
+      });
+
+      document.getElementById("record-ask").addEventListener("click", () => {
+        void beginAside("Hey Alfred");
+      });
+      document.getElementById("record-back").addEventListener("click", () => {
+        void finishAside().catch((err) => setStatus(err.message || "Couldn't return to the meeting.", "error"));
+      });
+      document.getElementById("record-stop").addEventListener("click", async () => {
+        if (!mediaRecorder) return;
+        try {
+          if (recordPhase === "aside") await finishAside();
+          stopSpeech();
+          recordedSeconds = recordElapsed();
+          const blob = await new Promise((resolve, reject) => {
+            mediaRecorder.onerror = () => reject(new Error("Recording failed."));
+            mediaRecorder.onstop = () => resolve(new Blob(recordChunks, { type: recordMime || "audio/webm" }));
+            if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+            else resolve(new Blob(recordChunks, { type: recordMime || "audio/webm" }));
+          });
+          stopMic();
+          stopDisplayShare();
+          recordPhase = "idle";
+          setRecordUi();
+          if (!blob.size) throw new Error("Recording produced no audio.");
+          const ext = recordMime.includes("mp4") ? "m4a" : "webm";
+          await submitAudioBlob(blob, `recording.${ext}`, recordMime || "audio/webm");
+        } catch (err) {
+          recordPhase = "idle";
+          stopMic();
+          setRecordUi();
+          setStatus(err.message || String(err), "error");
+        }
+      });
+
     </script>
   </body>
 </html>

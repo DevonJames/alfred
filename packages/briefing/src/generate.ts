@@ -32,8 +32,15 @@ import {
   type TaskReminder,
 } from "./reminders.js";
 import type { BriefingData, BriefingPayload } from "./types.js";
+import {
+  commuteDirection,
+  fetchCommute,
+  formatCommuteSpeech,
+  type CommuteSnapshot,
+} from "./commute.js";
 import { fetchWeather, formatWeatherSpeech } from "./weather.js";
 import { formatAgendaSpeech, type BriefingAgendaSlice } from "./agenda.js";
+import { formatFinanceSpeech, type FinanceDayPlan } from "./finance.js";
 import { formatFitnessSpeech, type FitnessDayPlan } from "./fitness.js";
 import { formatMedicineSpeech, type MedicineItem } from "./medicine.js";
 import { toXIngestBriefing } from "./x-ingest.js";
@@ -53,6 +60,8 @@ export interface GenerateBriefingOptions {
   agendaEvents?: (now: Date) => Promise<BriefingAgendaSlice>;
   /** Today's FitnessAlly snapshot, already filtered to the briefing day. */
   fitnessPlan?: (now: Date) => Promise<FitnessDayPlan | null>;
+  /** Today's Helmsman snapshot, already filtered to the briefing day. */
+  financePlan?: (now: Date) => Promise<FinanceDayPlan | null>;
   /** Untaken morning medicine. Ignored unless config.includeMedicineMorning is set. */
   medicineItems?: (now: Date) => Promise<MedicineItem[]>;
 }
@@ -76,12 +85,16 @@ export async function generateBriefing(
       }
       const agenda = await readAgenda(opts.agendaEvents, now);
       applyAgenda(hit.briefing, agenda, config.timezone);
-      const fitness = await readFitness(opts.fitnessPlan, now);
-      applyFitness(hit.briefing, fitness);
-      const medicine = config.includeMedicineMorning
-        ? await readMedicine(opts.medicineItems, now)
+      applyCommute(hit.briefing, await readCommute(config, now));
+      const fitness = config.includeFitness
+        ? await readFitness(opts.fitnessPlan, now)
         : null;
-      applyMedicine(hit.briefing, medicine);
+      applyFitness(hit.briefing, fitness, now, config.timezone);
+      const finance = config.includeFinance
+        ? await readFinance(opts.financePlan, now)
+        : null;
+      applyFinance(hit.briefing, finance);
+      applyMedicine(hit.briefing, null);
       hit.briefing.modules = await runEnabledBriefingModules({
         llm: opts.llm,
         profileId: config.profileId,
@@ -177,10 +190,8 @@ export async function generateBriefing(
     ? toXIngestBriefing(await loadXIngestDigest(config.profileId, dayKey, config.cacheDir))
     : null;
   const agenda = await readAgenda(opts.agendaEvents, now);
-  const fitness = await readFitness(opts.fitnessPlan, now);
-  const medicine = config.includeMedicineMorning
-    ? await readMedicine(opts.medicineItems, now)
-    : null;
+  const fitness = config.includeFitness ? await readFitness(opts.fitnessPlan, now) : null;
+  const finance = config.includeFinance ? await readFinance(opts.financePlan, now) : null;
 
   const data: BriefingData = {
     greeting,
@@ -215,8 +226,10 @@ export async function generateBriefing(
     generated: now.toISOString(),
   };
   applyAgenda(data, agenda, config.timezone);
-  applyFitness(data, fitness);
-  applyMedicine(data, medicine);
+  applyCommute(data, await readCommute(config, now));
+  applyFitness(data, fitness, now, config.timezone);
+  applyFinance(data, finance);
+  applyMedicine(data, null);
   data.modules = await runEnabledBriefingModules({
     llm: opts.llm,
     profileId: config.profileId,
@@ -237,6 +250,26 @@ export async function generateBriefing(
   }
 
   return payload;
+}
+
+async function readCommute(config: BriefingConfig, now: Date): Promise<CommuteSnapshot | null> {
+  if (!config.includeCommute) return null;
+  if (!config.homeAddress.trim() || !config.workAddress.trim()) return null;
+  try {
+    return await fetchCommute({
+      homeAddress: config.homeAddress,
+      workAddress: config.workAddress,
+      direction: commuteDirection(now, config.timezone, config.commuteSwitchTime),
+    });
+  } catch (err) {
+    console.warn("[briefing] commute", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+function applyCommute(briefing: BriefingData, commute: CommuteSnapshot | null): void {
+  briefing.commute = commute;
+  briefing.commuteText = commute ? formatCommuteSpeech(commute) : null;
 }
 
 async function readAgenda(
@@ -280,14 +313,42 @@ async function readFitness(
   }
 }
 
-function applyFitness(data: BriefingData, plan: FitnessDayPlan | null): void {
+function applyFitness(
+  data: BriefingData,
+  plan: FitnessDayPlan | null,
+  now: Date,
+  timezone: string,
+): void {
   if (!plan) {
     delete data.fitness;
     data.fitnessText = null;
     return;
   }
   data.fitness = plan;
-  data.fitnessText = formatFitnessSpeech(plan);
+  data.fitnessText = formatFitnessSpeech(plan, now, timezone);
+}
+
+async function readFinance(
+  load: GenerateBriefingOptions["financePlan"],
+  now: Date,
+): Promise<FinanceDayPlan | null> {
+  if (!load) return null;
+  try {
+    return await load(now);
+  } catch (err) {
+    console.warn("[briefing] finance", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+function applyFinance(data: BriefingData, plan: FinanceDayPlan | null): void {
+  if (!plan) {
+    delete data.finance;
+    data.financeText = null;
+    return;
+  }
+  data.finance = plan;
+  data.financeText = formatFinanceSpeech(plan);
 }
 
 async function readMedicine(

@@ -11,7 +11,7 @@
  * Node bundle: .alfred-memory.zip from another Alfred node → union merge into local OIP.
  *
  * Markdown folders (scheduled scan, separate from the file picker):
- * GET/POST /memory/ingest/folders · POST .../pick · POST .../scan · POST .../remove
+ * GET/POST /memory/ingest/folders · POST .../pick · POST .../scan · POST .../rename · POST .../remove
  * GET/POST /memory/ingest/notes-sources · POST .../scan · POST .../remove
  * GET /memory/ingest/x-session · POST /memory/ingest/x-login · POST .../x-login/close
  * POST /memory/ingest/youtube — one YouTube video URL → caption transcript in OIP
@@ -26,8 +26,10 @@ import {
   addWatchedDocsFolder,
   docsIngestSchedule,
   listWatchedDocsFolders,
+  pickLocalIngestFile,
   pickLocalMarkdownFolder,
   removeWatchedDocsFolder,
+  renameWatchedDocsFolder,
   scanWatchedDocsFolder,
 } from "../lib/docs-folders.js";
 import {
@@ -40,7 +42,7 @@ import {
   type AudioNoteFolderRow,
 } from "../lib/notes/folders.js";
 import type { IngestFileResult, IngestUploadMode } from "../lib/memory-ingest.js";
-import { ingestPhotoFiles, ingestUploadedFile } from "../lib/memory-ingest.js";
+import { ingestLocalDiskFile, ingestPhotoFiles, ingestUploadedFile } from "../lib/memory-ingest.js";
 import type { NotesIngestSourceList } from "../lib/notes-ingest-sources.js";
 import {
   addNotesIngestSource,
@@ -49,7 +51,11 @@ import {
   removeNotesIngestSource,
   scanNotesIngestSource,
 } from "../lib/notes-ingest-sources.js";
-import { kindFromFilename } from "../lib/text-extract.js";
+import {
+  isDocumentFileKind,
+  kindFromFilename,
+  kindFromFilenameAndBytes,
+} from "../lib/text-extract.js";
 import { ingestYouTubeLink } from "../lib/youtube-ingest.js";
 import {
   closeXIngestLogin,
@@ -213,6 +219,50 @@ memoryRouter.get("/ingest/folders", async (c) => {
   return c.json(await listWatchedDocsFolders());
 });
 
+memoryRouter.post("/ingest/file/pick", async (c) => {
+  const picked = await pickLocalIngestFile();
+  if (!picked.ok) {
+    return c.json(
+      {
+        error: picked.reason,
+        message:
+          picked.reason === "unsupported"
+            ? "File picker is only available on this Mac."
+            : "File selection cancelled",
+      },
+      picked.reason === "unsupported" ? 501 : 400,
+    );
+  }
+  return c.json(picked);
+});
+
+memoryRouter.post("/ingest/file/local", async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      path?: unknown;
+      mode?: unknown;
+      label?: unknown;
+    };
+    const filePath = typeof body.path === "string" ? body.path.trim() : "";
+    if (!filePath) return c.json({ error: "missing_path", message: "File path is required" }, 400);
+    let ingestMode: IngestUploadMode = "knowledge";
+    if (body.mode === "document") ingestMode = "document";
+    else if (body.mode === "photo") ingestMode = "photo";
+    else if (body.mode === "node-bundle") ingestMode = "node-bundle";
+    const label = typeof body.label === "string" ? body.label.trim() : "";
+    const result = await ingestLocalDiskFile({
+      filePath,
+      mode: ingestMode,
+      label: label || undefined,
+    });
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[memory-ingest] local file failed: ${message}`);
+    return c.json({ error: "ingest_failed", message }, 400);
+  }
+});
+
 memoryRouter.post("/ingest/folders/pick", async (c) => {
   const picked = await pickLocalMarkdownFolder();
   if (!picked.ok) {
@@ -306,6 +356,21 @@ memoryRouter.post("/ingest/voice-folders", async (c) => {
   }
 });
 
+memoryRouter.post("/ingest/folders/rename", async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { id?: unknown; label?: unknown };
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    const label = typeof body.label === "string" ? body.label.trim() : "";
+    if (!id) return c.json({ error: "missing_id", message: "Folder id is required" }, 400);
+    if (!label) return c.json({ error: "missing_label", message: "Label is required" }, 400);
+    const result = await renameWatchedDocsFolder({ id, label });
+    return c.json({ ok: true, ...result, folders: (await listWatchedDocsFolders()).folders });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: "rename_failed", message }, 400);
+  }
+});
+
 memoryRouter.post("/ingest/folders/remove", async (c) => {
   try {
     const id = await readFolderActionId(c);
@@ -364,10 +429,13 @@ memoryRouter.post("/ingest/folders", async (c) => {
 
 memoryRouter.get("/ingest", async (c) => {
   const providerId = process.env.ALFRED_MEMORY_PROVIDER_ID ?? "memory.oip-local";
-  const folders = await listWatchedDocsFolders().catch(() => ({
-    schedule: docsIngestSchedule(),
-    folders: [],
-  }));
+  const folders = await listWatchedDocsFolders().catch((err) => {
+    console.error("[ingest] list watched folders failed", err);
+    return {
+      schedule: docsIngestSchedule(),
+      folders: [],
+    };
+  });
   const voiceFolders = await listAudioNoteFolders().catch(() => ({
     folders: [] as AudioNoteFolderRow[],
     queue: {
@@ -395,6 +463,8 @@ memoryRouter.post("/ingest", async (c) => {
     let filename = "upload.txt";
     let bytes: Buffer;
     let ingestMode: IngestUploadMode = "knowledge";
+    let formLabel = "";
+    let projectIds: string[] = [];
 
     if (contentType.includes("multipart/form-data")) {
       const body = await c.req.parseBody({ all: true });
@@ -403,7 +473,13 @@ memoryRouter.post("/ingest", async (c) => {
         else if (body.mode === "photo") ingestMode = "photo";
         else if (body.mode === "node-bundle") ingestMode = "node-bundle";
       }
-      const label = typeof body.label === "string" ? body.label.trim() : "";
+      formLabel = typeof body.label === "string" ? body.label.trim() : "";
+      const rawProjects = body.projectId ?? body.projectIds;
+      if (typeof rawProjects === "string" && rawProjects.trim()) {
+        projectIds = rawProjects.split(",").map((id) => id.trim()).filter(Boolean);
+      } else if (Array.isArray(rawProjects)) {
+        projectIds = rawProjects.map((id) => String(id).trim()).filter(Boolean);
+      }
       const uploads = asUploadFiles(body.file);
       if (!uploads.length) {
         return c.json(
@@ -430,16 +506,30 @@ memoryRouter.post("/ingest", async (c) => {
           });
         }
         console.log(
-          `[memory-ingest] photo ${files.length} file(s)${label ? ` label=${label}` : ""}`,
+          `[memory-ingest] photo ${files.length} file(s)${formLabel ? ` label=${formLabel}` : ""}`,
         );
-        const result = await ingestPhotoFiles({ files, label: label || undefined });
+        const result = await ingestPhotoFiles({
+          files,
+          label: formLabel || undefined,
+          projectIds: projectIds.length ? projectIds : undefined,
+        });
         const accept = c.req.header("accept") ?? "";
         if (accept.includes("text/html")) return c.html(successPageHtml(result));
         return c.json({ ok: true, ...result });
       }
       const file = uploads[0]!;
       filename = file.name || filename;
+      const hinted = typeof body.filename === "string" ? body.filename.trim() : "";
+      if (
+        hinted &&
+        (kindFromFilename(filename) === "unknown" || /^(blob|file|upload)$/i.test(filename))
+      ) {
+        filename = hinted;
+      }
       bytes = Buffer.from(await file.arrayBuffer());
+      console.log(
+        `[memory-ingest] ${ingestMode} name=${filename} uploadName=${file.name || ""} bytes=${bytes.byteLength}`,
+      );
     } else if (
       contentType.includes("application/zip") ||
       contentType.includes("application/x-zip-compressed")
@@ -452,6 +542,11 @@ memoryRouter.post("/ingest", async (c) => {
       ingestMode = "document";
       const qName = c.req.query("filename");
       filename = qName || "upload.pdf";
+      bytes = Buffer.from(await c.req.arrayBuffer());
+    } else if (contentType.includes("application/epub+zip")) {
+      ingestMode = "document";
+      const qName = c.req.query("filename");
+      filename = qName || "upload.epub";
       bytes = Buffer.from(await c.req.arrayBuffer());
     } else if (contentType.startsWith("image/")) {
       ingestMode = "photo";
@@ -493,7 +588,7 @@ memoryRouter.post("/ingest", async (c) => {
       bytes = Buffer.from(text, "utf8");
     }
 
-    const kind = kindFromFilename(filename);
+    const kind = kindFromFilenameAndBytes(filename, bytes);
     if (ingestMode === "node-bundle") {
       const lower = filename.toLowerCase();
       if (!lower.endsWith(".zip")) {
@@ -506,9 +601,13 @@ memoryRouter.post("/ingest", async (c) => {
         );
       }
     } else if (ingestMode === "document") {
-      if (kind !== "pdf") {
+      if (!isDocumentFileKind(kind)) {
         return c.json(
-          { error: "unsupported_extension", message: "Document mode accepts PDF files (.pdf)" },
+          {
+            error: "unsupported_extension",
+            message:
+              "Document mode accepts PDF, Word, EPUB, Markdown, text, and RTF (.pdf, .docx, .epub, .md, .txt, .rtf, .rtfd)",
+          },
           400,
         );
       }
@@ -522,14 +621,8 @@ memoryRouter.post("/ingest", async (c) => {
           400,
         );
       }
-    } else if (kind === "pdf") {
-      return c.json(
-        {
-          error: "unsupported_extension",
-          message: "PDFs use Document mode. Choose Document in the ingest form.",
-        },
-        400,
-      );
+    } else if (kind === "pdf" || kind === "docx" || kind === "epub") {
+      ingestMode = "document";
     } else if (kind === "image") {
       return c.json(
         {
@@ -540,13 +633,24 @@ memoryRouter.post("/ingest", async (c) => {
       );
     } else if (kind === "unknown") {
       return c.json(
-        { error: "unsupported_extension", message: "Use .json, .txt, .md, or .rtf" },
+        {
+          error: "unsupported_extension",
+          message:
+            "Use .json, .txt, .md, .rtf, or .rtfd. RTFD packages cannot be uploaded from the browser file picker — click Choose on this Mac…",
+        },
         400,
       );
     }
 
     if (!bytes.byteLength) {
-      return c.json({ error: "empty_file", message: "Uploaded file is empty" }, 400);
+      const rtfdHint =
+        kind === "rtfd"
+          ? " The browser cannot read .rtfd packages (they are folders). Click Choose on this Mac…"
+          : "";
+      return c.json(
+        { error: "empty_file", message: `Uploaded file is empty.${rtfdHint}` },
+        400,
+      );
     }
 
     const queryLabel = c.req.query("label")?.trim();
@@ -554,7 +658,8 @@ memoryRouter.post("/ingest", async (c) => {
       filename,
       bytes,
       mode: ingestMode,
-      label: queryLabel || undefined,
+      label: formLabel || queryLabel || undefined,
+      projectIds: projectIds.length ? projectIds : undefined,
     });
     const accept = c.req.header("accept") ?? "";
     if (accept.includes("text/html") && contentType.includes("multipart/form-data")) {
@@ -738,7 +843,7 @@ function ingestPageHtml(
       font-size: 0.75rem;
       line-height: 1.45;
     }
-    #photo-label-hint { margin-top: 0; }
+    #file-label-hint { margin-top: 0; }
     #ingest-status,
     #folder-status,
     #notes-source-status,
@@ -791,8 +896,6 @@ function ingestPageHtml(
       list-style: none;
       margin: 0;
       padding: 0;
-      max-height: 16rem;
-      overflow: auto;
     }
     #folder-list li,
     #notes-source-list li,
@@ -823,6 +926,12 @@ function ingestPageHtml(
     .folder-meta { font-size: 0.7rem; color: var(--muted); }
     .folder-note { margin-top: 0.4rem; font-size: 0.75rem; color: var(--fg); }
     .folder-row-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
+    #folder-list input.folder-rename {
+      width: 100%;
+      margin: 0 0 0.35rem;
+      font-size: 0.82rem;
+    }
+    #folder-list li.is-renaming strong { display: none; }
     .missing { color: var(--warn); }
     .foot {
       margin: 1rem 0 0;
@@ -902,7 +1011,7 @@ function ingestPageHtml(
         <li>Split remaining details into individual OIP memory records</li>
         <li>Keep the original file as a content-addressed artifact</li>
       </ul>
-      <p class="hint" id="hint">Prefer <code>.json</code> (see <code>docs/knowledge-export-prompt.md</code>). Markdown / txt / rtf still work via section splitting. Provider: <code>${escapeHtml(providerId)}</code>.</p>
+      <p class="hint" id="hint">Prefer <code>.json</code> (see <code>docs/knowledge-export-prompt.md</code>). Markdown / txt / rtf still work via section splitting. <code>.rtfd</code> packages need Choose on this Mac… — the browser file picker cannot read them. Provider: <code>${escapeHtml(providerId)}</code>.</p>
       <form id="ingest-form" method="post" action="/memory/ingest" enctype="multipart/form-data">
         <label for="mode">What are you uploading?</label>
         <select id="mode" name="mode">
@@ -912,11 +1021,14 @@ function ingestPageHtml(
           <option value="node-bundle">Alfred Memory File from Another Node</option>
         </select>
         <label for="file" id="file-label">Knowledge export</label>
-        <input id="file" name="file" type="file" accept=".json,.txt,.md,.markdown,.rtf,application/json,text/plain,text/markdown,application/rtf" required />
-        <div id="photo-label-wrap" hidden>
-          <label for="photo-label">Label</label>
-          <input id="photo-label" name="label" type="text" placeholder="Kitchen remodel · receipts" autocomplete="off" />
-          <p class="hint" id="photo-label-hint">Optional. Same as a folder label: it becomes a hub in the memory graph, and every photo plus its extracted facts connect to it. Multiple photos in one upload are also linked to each other.</p>
+        <input id="file" name="file" type="file" accept=".json,.txt,.md,.markdown,.rtf,.rtfd,.pdf,.docx,.epub" />
+        <div class="folder-actions">
+          <button type="button" id="file-pick" class="secondary">Choose on this Mac…</button>
+        </div>
+        <div id="file-label-wrap">
+          <label for="file-collection-label">Label</label>
+          <input id="file-collection-label" name="label" type="text" placeholder="Project docs" autocomplete="off" />
+          <p class="hint" id="file-label-hint">Optional. Same as a folder label: it becomes a Collection hub, and every entity and assertion identified while ingesting connects to it.</p>
         </div>
         <button type="submit" id="ingest-submit">Analyze &amp; ingest</button>
         <p id="ingest-status"></p>
@@ -966,12 +1078,12 @@ function ingestPageHtml(
         </div>
       </form>
       <p id="notes-source-status"></p>
-      <p class="kicker">Currently scanning</p>
+      <p class="kicker" id="notes-source-kicker">${notesWatchKicker(notesSources.sources.length)}</p>
       <ul id="notes-source-list">${renderNotesSourceListItems(notesSources)}</ul>
     </section>
     <section>
       <h2>Markdown folders</h2>
-      <p>Watch a folder of <code>.md</code>, <code>.txt</code>, <code>.rtf</code>, and <code>.pdf</code> files. The label becomes a hub in the memory graph; every file and section ingested from the folder connects to it. Alfred also scans it ${escapeHtml(folderList.schedule.label)} and re-ingests files that changed.</p>
+      <p>Watch a folder of <code>.md</code>, <code>.txt</code>, <code>.rtf</code>, <code>.rtfd</code>, <code>.pdf</code>, <code>.docx</code>, and <code>.epub</code> files. The label becomes a hub in the memory graph; every file and section ingested from the folder connects to it. Rename a watched folder to retitle that hub and the label copies on records ingest already created. Alfred also scans it ${escapeHtml(folderList.schedule.label)} and re-ingests files that changed.</p>
       <form id="folder-form" class="folder-form" method="post" action="/memory/ingest/folders">
         <label for="folder-path">Folder on this Mac</label>
         <input id="folder-path" name="path" type="text" placeholder="/Users/you/Documents/docs" autocomplete="off" />
@@ -983,7 +1095,7 @@ function ingestPageHtml(
         </div>
       </form>
       <p id="folder-status"></p>
-      <p class="kicker">Currently watching</p>
+      <p class="kicker" id="folder-kicker">${folderWatchKicker(folderList.folders.length)}</p>
       <ul id="folder-list">${renderFolderListItems(folderList)}</ul>
     </section>
     <section>
@@ -1037,14 +1149,21 @@ function ingestPageHtml(
     function syncMode() {
       const m = mode.value;
       file.multiple = false;
-      document.getElementById("photo-label-wrap").hidden = true;
-      document.getElementById("photo-label").disabled = true;
+      const labelWrap = document.getElementById("file-label-wrap");
+      const labelInput = document.getElementById("file-collection-label");
+      const labelHint = document.getElementById("file-label-hint");
+      const showLabel = m !== "node-bundle";
+      labelWrap.hidden = !showLabel;
+      labelInput.disabled = !showLabel;
       if (m === "document") {
-        file.accept = ".pdf,application/pdf";
-        label.textContent = "PDF document";
-        intro.textContent = "Upload a PDF. Alfred will:";
-        bullets.innerHTML = "<li>Extract text from each page</li><li>Store verbatim page sections as OIP memories</li><li>Keep the original PDF as a content-addressed artifact</li>";
-        hint.innerHTML = "USER.md is not changed. Scanned image-only PDFs cannot be ingested. Provider: <code>" + provider + "</code>.";
+        // Extensions only — MIME types like application/epub+zip hide .epub in the macOS picker.
+        file.accept = ".pdf,.docx,.epub,.md,.markdown,.txt,.rtf,.rtfd";
+        label.textContent = "PDF, Word, EPUB, Markdown, text, or RTF";
+        intro.textContent = "Upload a document. Alfred will:";
+        bullets.innerHTML = "<li>Extract the text</li><li>Store verbatim sections as OIP memories</li><li>Keep the original file as a content-addressed artifact</li><li>If you add a label, make it a Collection hub and connect every extracted entity and assertion to it</li>";
+        hint.innerHTML = "USER.md is not changed. Scanned image-only PDFs cannot be ingested. Word files must be .docx. Markdown, .txt, and .rtf are stored as documents, not knowledge exports. Provider: <code>" + provider + "</code>.";
+        labelInput.placeholder = "Project docs";
+        labelHint.textContent = "Optional. Same as a folder label: it becomes a Collection hub, and every entity and assertion identified while ingesting connects to it.";
       } else if (m === "photo") {
         file.accept = ".jpg,.jpeg,.png,.gif,.webp,.bmp,.tif,.tiff,.heic,.heif,image/jpeg,image/png,image/webp,image/heic";
         file.multiple = true;
@@ -1052,8 +1171,8 @@ function ingestPageHtml(
         intro.textContent = "Upload one or more photos. Alfred will:";
         bullets.innerHTML = "<li>Run vision OCR and describe each scene (Grok Vision, or OpenAI if no Grok key)</li><li>Convert iPhone HEIC/HEIF photos to JPEG so vision and the graph can read them</li><li>Treat photos in this upload as a connected set</li><li>If you add a label, make it a hub node like a watched folder</li>";
         hint.innerHTML = "iPhone photos (.heic) are supported. Needs <code>GROK_API_KEY</code> (or <code>XAI_API_KEY</code>) or <code>OPENAI_API_KEY</code>. USER.md is not changed. Provider: <code>" + provider + "</code>.";
-        document.getElementById("photo-label-wrap").hidden = false;
-        document.getElementById("photo-label").disabled = false;
+        labelInput.placeholder = "Kitchen remodel · receipts";
+        labelHint.textContent = "Optional. Same as a folder label: it becomes a hub in the memory graph, and every photo plus its extracted facts connect to it. Multiple photos in one upload are also linked to each other.";
       } else if (m === "node-bundle") {
         file.accept = ".zip,.alfred-memory.zip,application/zip";
         label.textContent = "Alfred Memory File (.alfred-memory.zip)";
@@ -1061,20 +1180,96 @@ function ingestPageHtml(
         bullets.innerHTML = "<li>Union-merge packages and artifacts into this machine's OIP store</li><li>Keep local-only memories (never wipe)</li><li>Keep both revision histories when the same record diverged; prefer the newer head</li><li>Rebuild search/graph indexes afterward</li>";
         hint.innerHTML = "Export on the other node with <code>pnpm memory -- oip-bundle-export ./node.alfred-memory.zip</code>, then upload here. Persona / briefing files are not included. Provider: <code>" + provider + "</code>.";
       } else {
-        file.accept = ".json,.txt,.md,.markdown,.rtf,application/json,text/plain,text/markdown,application/rtf";
+        file.accept = ".json,.txt,.md,.markdown,.rtf,.rtfd,.pdf,.docx,.epub";
         label.textContent = "Knowledge export";
         intro.textContent = "Upload a knowledge export. Alfred will:";
-        bullets.innerHTML = "<li>Merge high-priority / how-to-work sections into <code>USER.md</code></li><li>Split remaining details into individual OIP memory records</li><li>Keep the original file as a content-addressed artifact</li>";
-        hint.innerHTML = "Prefer <code>.json</code> (see <code>docs/knowledge-export-prompt.md</code>). Markdown / txt / rtf still work via section splitting. Provider: <code>" + provider + "</code>.";
+        bullets.innerHTML = "<li>Merge high-priority / how-to-work sections into <code>USER.md</code></li><li>Split remaining details into individual OIP memory records</li><li>If you add a label, make it a Collection hub and connect those records to it</li><li>Keep the original file as a content-addressed artifact</li>";
+        hint.innerHTML = "Prefer <code>.json</code> (see <code>docs/knowledge-export-prompt.md</code>). Markdown / txt / rtf still work via section splitting. <code>.rtfd</code> packages need Choose on this Mac… — the browser file picker cannot read them. Provider: <code>" + provider + "</code>.";
+        labelInput.placeholder = "Project docs";
+        labelHint.textContent = "Optional. Same as a folder label: it becomes a Collection hub, and every entity and assertion identified while ingesting connects to it.";
       }
     }
     mode.addEventListener("change", syncMode);
+    file.addEventListener("change", () => {
+      const name = file.files && file.files[0] ? file.files[0].name : "";
+      if (/\.(pdf|docx|epub)$/i.test(name) && mode.value !== "document" && mode.value !== "node-bundle") {
+        mode.value = "document";
+        syncMode();
+      }
+    });
     syncMode();
 
     const ingestForm = document.getElementById("ingest-form");
     const ingestSubmit = document.getElementById("ingest-submit");
     const ingestStatus = document.getElementById("ingest-status");
     const ingestResult = document.getElementById("ingest-result");
+    const filePick = document.getElementById("file-pick");
+    function readDirEntries(dirEntry) {
+      return new Promise(function (resolve, reject) {
+        const reader = dirEntry.createReader();
+        const all = [];
+        function next() {
+          reader.readEntries(function (batch) {
+            if (!batch.length) return resolve(all);
+            for (let i = 0; i < batch.length; i++) all.push(batch[i]);
+            next();
+          }, reject);
+        }
+        next();
+      });
+    }
+    function readFileEntry(entry) {
+      return new Promise(function (resolve, reject) {
+        entry.file(resolve, reject);
+      });
+    }
+    async function findTxtRtf(dirEntry) {
+      const kids = await readDirEntries(dirEntry);
+      let rtf = null;
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (kid.isFile && /^TXT\\.rtf$/i.test(kid.name)) return readFileEntry(kid);
+        if (kid.isFile && /\\.rtf$/i.test(kid.name) && !rtf) rtf = kid;
+      }
+      if (rtf) return readFileEntry(rtf);
+      for (let i = 0; i < kids.length; i++) {
+        if (kids[i].isDirectory) {
+          const nested = await findTxtRtf(kids[i]);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    }
+    async function packRtfdIfNeeded() {
+      const chosen = file.files && file.files[0];
+      if (!chosen) return null;
+      if (!/\\.rtfd$/i.test(chosen.name)) return chosen;
+      if (chosen.size > 64) return chosen;
+      const entries = file.webkitEntries;
+      if (entries && entries[0] && entries[0].isDirectory) {
+        const txt = await findTxtRtf(entries[0]);
+        if (txt) return new File([txt], chosen.name, { type: "application/rtf" });
+      }
+      return null;
+    }
+    function showIngestSuccess(data) {
+      ingestStatus.classList.remove("is-error");
+      ingestStatus.textContent = "Ingested.";
+      const bits = [];
+      bits.push("<p><strong>" + esc(data.filename || "upload") + "</strong> stored as <code>" + esc(data.mode || "") + "</code>.</p>");
+      if (data.label) bits.push("<p>Label hub: <strong>" + esc(data.label) + "</strong></p>");
+      if (Array.isArray(data.filenames) && data.filenames.length > 1) {
+        bits.push("<p>" + data.filenames.length + " photos: " + esc(data.filenames.join(", ")) + "</p>");
+      }
+      if (data.created) {
+        bits.push("<p>Created records — entities " + data.created.entities +
+          ", observations " + data.created.observations +
+          ", assertions " + data.created.assertions + "</p>");
+      }
+      bits.push('<p><a href="/memory/graph">Browse graph</a></p>');
+      ingestResult.innerHTML = bits.join("");
+      ingestResult.hidden = false;
+    }
     ingestForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       ingestResult.hidden = true;
@@ -1088,33 +1283,66 @@ function ingestPageHtml(
           ? "Analyzing photo — vision can take a minute. Stay on this page."
           : "Ingesting…";
       ingestSubmit.disabled = true;
+      if (filePick) filePick.disabled = true;
       try {
+        const packed = await packRtfdIfNeeded();
+        if (!packed) {
+          const name = file.files && file.files[0] ? file.files[0].name : "";
+          if (/\\.rtfd$/i.test(name)) {
+            throw new Error("The browser cannot read .rtfd packages. Click Choose on this Mac…");
+          }
+          throw new Error("Choose a file first, or click Choose on this Mac…");
+        }
+        const fd = new FormData(ingestForm);
+        fd.set("file", packed);
+        fd.set("filename", packed.name);
         const res = await fetch(api("/memory/ingest"), {
           method: "POST",
           headers: { accept: "application/json" },
-          body: new FormData(ingestForm),
+          body: fd,
         });
         const data = await readJson(res);
-        ingestStatus.textContent = "Ingested.";
-        const bits = [];
-        bits.push("<p><strong>" + esc(data.filename || "upload") + "</strong> stored as <code>" + esc(data.mode || "") + "</code>.</p>");
-        if (data.label) bits.push("<p>Label hub: <strong>" + esc(data.label) + "</strong></p>");
-        if (Array.isArray(data.filenames) && data.filenames.length > 1) {
-          bits.push("<p>" + data.filenames.length + " photos: " + esc(data.filenames.join(", ")) + "</p>");
-        }
-        if (data.created) {
-          bits.push("<p>Created records — entities " + data.created.entities +
-            ", observations " + data.created.observations +
-            ", assertions " + data.created.assertions + "</p>");
-        }
-        bits.push('<p><a href="/memory/graph">Browse graph</a></p>');
-        ingestResult.innerHTML = bits.join("");
-        ingestResult.hidden = false;
+        showIngestSuccess(data);
       } catch (err) {
         ingestStatus.classList.add("is-error");
         ingestStatus.textContent = err && err.message ? err.message : String(err);
       } finally {
         ingestSubmit.disabled = false;
+        if (filePick) filePick.disabled = false;
+      }
+    });
+    filePick && filePick.addEventListener("click", async () => {
+      ingestResult.hidden = true;
+      ingestResult.innerHTML = "";
+      ingestStatus.classList.remove("is-error");
+      ingestStatus.textContent = "Opening file picker…";
+      ingestSubmit.disabled = true;
+      filePick.disabled = true;
+      try {
+        const picked = await readJson(await fetch(api("/memory/ingest/file/pick"), { method: "POST" }));
+        ingestStatus.textContent = "Ingesting " + (picked.filename || "file") + "…";
+        const labelInput = document.getElementById("file-collection-label");
+        const res = await fetch(api("/memory/ingest/file/local"), {
+          method: "POST",
+          headers: { accept: "application/json", "content-type": "application/json" },
+          body: JSON.stringify({
+            path: picked.path,
+            mode: mode.value,
+            label: labelInput ? labelInput.value.trim() : "",
+          }),
+        });
+        const data = await readJson(res);
+        showIngestSuccess(data);
+      } catch (err) {
+        if (/cancelled/i.test(err && err.message ? err.message : "")) {
+          ingestStatus.textContent = "";
+          return;
+        }
+        ingestStatus.classList.add("is-error");
+        ingestStatus.textContent = err && err.message ? err.message : String(err);
+      } finally {
+        ingestSubmit.disabled = false;
+        filePick.disabled = false;
       }
     });
 
@@ -1150,11 +1378,13 @@ function ingestPageHtml(
       li.classList.toggle("is-busy", !!busy);
       const scanBtn = li.querySelector("[data-action=scan]");
       const removeBtn = li.querySelector("[data-action=remove]");
+      const renameBtn = li.querySelector("[data-action=rename]");
       if (scanBtn) {
         scanBtn.disabled = !!busy;
         scanBtn.textContent = busy ? "Scanning…" : "Scan now";
       }
       if (removeBtn) removeBtn.disabled = !!busy;
+      if (renameBtn) renameBtn.disabled = !!busy;
       let noteEl = li.querySelector(".folder-note");
       if (note) {
         if (!noteEl) {
@@ -1165,6 +1395,107 @@ function ingestPageHtml(
         noteEl.textContent = note;
       } else if (noteEl) {
         noteEl.remove();
+      }
+    }
+    function setRenameChrome(li, renaming) {
+      const scanBtn = li.querySelector("[data-action=scan]");
+      const removeBtn = li.querySelector("[data-action=remove]");
+      const renameBtn = li.querySelector("[data-action=rename]");
+      if (scanBtn) scanBtn.disabled = renaming;
+      if (removeBtn) removeBtn.disabled = renaming;
+      if (renameBtn) renameBtn.hidden = renaming;
+    }
+    function beginFolderRename(id) {
+      const li = folderRow(id);
+      if (!li || li.classList.contains("is-renaming")) return;
+      li.classList.add("is-renaming");
+      const current = li.getAttribute("data-label") || "";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "folder-rename";
+      input.value = current;
+      input.setAttribute("aria-label", "New folder label");
+      const strong = li.querySelector("strong");
+      if (strong) li.insertBefore(input, strong);
+      const actions = li.querySelector(".folder-row-actions");
+      const save = document.createElement("button");
+      save.type = "button";
+      save.setAttribute("data-action", "save-rename");
+      save.setAttribute("data-id", id);
+      save.textContent = "Save";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "secondary";
+      cancel.setAttribute("data-action", "cancel-rename");
+      cancel.setAttribute("data-id", id);
+      cancel.textContent = "Cancel";
+      if (actions) {
+        actions.appendChild(save);
+        actions.appendChild(cancel);
+      }
+      setRenameChrome(li, true);
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          commitFolderRename(id).catch((err) => setFolderStatus(err.message || String(err), true));
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          cancelFolderRename(id);
+        }
+      });
+      input.focus();
+      input.select();
+    }
+    function cancelFolderRename(id) {
+      const li = folderRow(id);
+      if (!li) return;
+      li.classList.remove("is-renaming");
+      const input = li.querySelector("input.folder-rename");
+      if (input) input.remove();
+      const save = li.querySelector("[data-action=save-rename]");
+      if (save) save.remove();
+      const cancel = li.querySelector("[data-action=cancel-rename]");
+      if (cancel) cancel.remove();
+      setRenameChrome(li, false);
+    }
+    async function commitFolderRename(id) {
+      const li = folderRow(id);
+      if (!li) return;
+      const input = li.querySelector("input.folder-rename");
+      const next = String(input && input.value ? input.value : "").trim();
+      const current = li.getAttribute("data-label") || "";
+      if (!next) {
+        setFolderStatus("Label is required.", true);
+        if (input) input.focus();
+        return;
+      }
+      if (next === current) {
+        cancelFolderRename(id);
+        return;
+      }
+      setFolderStatus("Renaming…");
+      const saveBtn = li.querySelector("[data-action=save-rename]");
+      if (saveBtn) saveBtn.disabled = true;
+      if (input) input.disabled = true;
+      await paint();
+      try {
+        const data = await readJson(await fetch(api("/memory/ingest/folders/rename"), {
+          method: "POST",
+          headers: { accept: "application/json", "content-type": "application/json" },
+          body: JSON.stringify({ id, label: next }),
+        }));
+        if (Array.isArray(data.folders)) renderFolders(data.folders);
+        const n = typeof data.updated === "number" ? data.updated : 0;
+        setFolderStatus(
+          n
+            ? "Renamed to " + next + ". Updated " + n + " memor" + (n === 1 ? "y" : "ies") + "."
+            : "Renamed to " + next + ".",
+        );
+      } catch (err) {
+        if (saveBtn) saveBtn.disabled = false;
+        if (input) input.disabled = false;
+        throw err;
       }
     }
     async function postFolderAction(path, id) {
@@ -1179,19 +1510,27 @@ function ingestPageHtml(
       const d = new Date(iso);
       return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
     }
+    function setFolderKicker(count) {
+      const kicker = document.getElementById("folder-kicker");
+      if (kicker) kicker.textContent = count
+        ? "Currently watching · " + count
+        : "Currently watching";
+    }
     function renderFolders(folders) {
+      setFolderKicker(folders.length);
       if (!folders.length) {
         folderList.innerHTML = '<li class="empty">No markdown folders are being scanned yet.</li>';
         return;
       }
       folderList.innerHTML = folders.map((f) => {
         const missing = f.exists ? "" : '<span class="missing"> · folder missing</span>';
-        return '<li data-id="' + esc(f.id) + '"><strong>' + esc(f.label) + '</strong>' +
+        return '<li data-id="' + esc(f.id) + '" data-label="' + esc(f.label) + '"><strong>' + esc(f.label) + '</strong>' +
           '<code class="folder-path">' + esc(f.path) + '</code>' +
           '<div class="folder-meta">' + f.trackedFiles + ' file' + (f.trackedFiles === 1 ? "" : "s") +
           ' · last scan ' + formatWhen(f.lastIngestedAt) + missing + '</div>' +
           '<div class="folder-row-actions">' +
           '<button type="button" data-action="scan" data-id="' + esc(f.id) + '">Scan now</button>' +
+          '<button type="button" class="secondary" data-action="rename" data-id="' + esc(f.id) + '">Rename</button>' +
           '<button type="button" class="secondary" data-action="remove" data-id="' + esc(f.id) + '">Stop watching</button>' +
           '</div></li>';
       }).join("");
@@ -1282,7 +1621,8 @@ function ingestPageHtml(
       const data = await readJson(await fetch(api("/memory/ingest/folders"), {
         headers: { accept: "application/json" },
       }));
-      renderFolders(data.folders || []);
+      if (!Array.isArray(data.folders)) return data;
+      renderFolders(data.folders);
       return data;
     }
     async function addFolder(path, label) {
@@ -1304,7 +1644,7 @@ function ingestPageHtml(
           headers: { accept: "application/json" },
           body,
         }));
-        renderFolders(registered.folders || []);
+        if (Array.isArray(registered.folders)) renderFolders(registered.folders);
         const sourceId = registered.source && registered.source.id;
         if (!sourceId) throw new Error("Folder registered but no id returned");
         setFolderStatus("Now watching. Running first scan…");
@@ -1318,7 +1658,7 @@ function ingestPageHtml(
           headers: { accept: "application/json" },
           body: scanBody,
         }));
-        renderFolders(scanned.folders || []);
+        if (Array.isArray(scanned.folders)) renderFolders(scanned.folders);
         folderPath.value = "";
         folderLabel.value = "";
         setFolderStatus(
@@ -1380,20 +1720,27 @@ function ingestPageHtml(
           setRowBusy(id, true, "Removing…");
           await paint();
           const data = await postFolderAction("/memory/ingest/folders/remove", id);
-          renderFolders(data.folders || []);
+          if (Array.isArray(data.folders)) renderFolders(data.folders);
           setFolderStatus("Stopped watching that folder.");
         } else if (action === "scan") {
           setFolderStatus("Scanning…");
           setRowBusy(id, true, "Scanning…");
           await paint();
           const data = await postFolderAction("/memory/ingest/folders/scan", id);
-          renderFolders(data.folders || []);
+          if (Array.isArray(data.folders)) renderFolders(data.folders);
           const speech = data.run && data.run.speech ? data.run.speech : "Scan finished.";
           setFolderStatus(speech);
           setRowBusy(id, false, speech);
+        } else if (action === "rename") {
+          beginFolderRename(id);
+        } else if (action === "save-rename") {
+          await commitFolderRename(id);
+        } else if (action === "cancel-rename") {
+          cancelFolderRename(id);
         }
       } catch (err) {
-        setRowBusy(id, false);
+        const li = folderRow(id);
+        if (!li || !li.classList.contains("is-renaming")) setRowBusy(id, false);
         setFolderStatus(err.message || String(err), true);
       }
     });
@@ -1436,7 +1783,15 @@ function ingestPageHtml(
         noteEl.remove();
       }
     }
+    function setNotesKicker(count) {
+      const kicker = document.getElementById("notes-source-kicker");
+      if (kicker) kicker.textContent = count
+        ? "Currently scanning · " + count
+        : "Currently scanning";
+    }
     function renderNotesSources(sources) {
+      if (!Array.isArray(sources)) return;
+      setNotesKicker(sources.length);
       if (!sources.length) {
         notesList.innerHTML = '<li class="empty">No Apple Notes are being scanned yet.</li>';
         return;
@@ -2093,6 +2448,14 @@ function renderVoiceFolderListItems(folders: AudioNoteFolderRow[]): string {
     .join("");
 }
 
+function folderWatchKicker(count: number): string {
+  return count ? `Currently watching · ${count}` : "Currently watching";
+}
+
+function notesWatchKicker(count: number): string {
+  return count ? `Currently scanning · ${count}` : "Currently scanning";
+}
+
 function renderFolderListItems(folderList: DocsFolderList): string {
   if (!folderList.folders.length) {
     return `<li class="empty">No markdown folders are being scanned yet.</li>`;
@@ -2104,11 +2467,12 @@ function renderFolderListItems(folderList: DocsFolderList): string {
         : "not scanned yet";
       const missing = f.exists ? "" : `<span class="missing"> · folder missing</span>`;
       const files = `${f.trackedFiles} file${f.trackedFiles === 1 ? "" : "s"}`;
-      return `<li data-id="${escapeHtml(f.id)}"><strong>${escapeHtml(f.label)}</strong>
+      return `<li data-id="${escapeHtml(f.id)}" data-label="${escapeHtml(f.label)}"><strong>${escapeHtml(f.label)}</strong>
         <code class="folder-path">${escapeHtml(f.path)}</code>
         <div class="folder-meta">${files} · last scan ${when}${missing}</div>
         <div class="folder-row-actions">
           <button type="button" data-action="scan" data-id="${escapeHtml(f.id)}">Scan now</button>
+          <button type="button" class="secondary" data-action="rename" data-id="${escapeHtml(f.id)}">Rename</button>
           <button type="button" class="secondary" data-action="remove" data-id="${escapeHtml(f.id)}">Stop watching</button>
         </div></li>`;
     })

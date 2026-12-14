@@ -9,8 +9,9 @@
  */
 
 import { Hono } from "hono";
+import { demoCompanion, demoSecretMatches } from "../lib/demo-companion.js";
 import { endLiveConversation } from "../lib/livekit-session-end.js";
-import { mintLiveKitClientToken } from "../lib/livekit-token.js";
+import { mintLiveKitClientToken, tokenStackForRequest } from "../lib/livekit-token.js";
 import {
   digSpeechEngineNewsArticle,
   generateSilentTextReply,
@@ -18,16 +19,25 @@ import {
   isSpeechEngineStack,
   mintSpeechEngineConversationToken,
 } from "../lib/speech-engine.js";
+import { currentVoiceStack, loadVoiceChoice } from "../lib/voice-choice.js";
 
 export const tokenRouter = new Hono();
 
 tokenRouter.get("/token", async (c) => {
-  if (isSpeechEngineStack()) {
+  if (demoCompanion() && !demoSecretMatches(c.req.header("x-demo-secret"))) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  await loadVoiceChoice();
+  const stack = tokenStackForRequest(c.req.query("stack"), currentVoiceStack());
+  if (stack === "live2") {
     const minted = await mintSpeechEngineConversationToken();
     if (!minted.ok) return c.json({ error: minted.error, voiceStack: "live2" }, minted.status);
     return c.json(minted.body);
   }
-  const minted = await mintLiveKitClientToken({ client: "web" });
+  const minted = await mintLiveKitClientToken({
+    client: "web",
+    stack: stack === "live" ? "live" : "cascade",
+  });
   if (!minted.ok) {
     return c.json({ error: minted.error }, minted.status);
   }
@@ -38,6 +48,64 @@ tokenRouter.get("/token", async (c) => {
 tokenRouter.post("/speech/hush", async (c) => {
   await hushSpeechEngineReplies();
   return c.json({ ok: true });
+});
+
+/** NVC practice start/end for VOICE=live2 (Speech Engine). Cascade/live use alfred.control. */
+tokenRouter.post("/speech/nvc", async (c) => {
+  if (!isSpeechEngineStack()) {
+    return c.json({ error: "Speech NVC control requires VOICE=live2. Use the Talk NVC button on LiveKit stacks." }, 503);
+  }
+  let body: {
+    action?: unknown;
+    mode?: unknown;
+    heat?: unknown;
+    beginner?: unknown;
+    topic?: unknown;
+    topicSource?: unknown;
+  };
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    return c.json({ error: "Invalid JSON" }, 400);
+  }
+  if (
+    body.action !== "start" &&
+    body.action !== "end" &&
+    body.action !== "configure" &&
+    body.action !== "help"
+  ) {
+    return c.json({ error: "action must be start, end, configure, or help" }, 400);
+  }
+  const { applyNvcSpeechCommand } = await import("../lib/nvc-speech.js");
+  const { primeVerbatimSpeech } = await import("../lib/speech-engine.js");
+  const result = applyNvcSpeechCommand({
+    action: body.action,
+    mode:
+      body.mode === "coach-demo" || body.mode === "me-practice" || body.mode === "live"
+        ? body.mode
+        : undefined,
+    heat: body.heat === "mild" || body.heat === "warm" || body.heat === "hot" ? body.heat : undefined,
+    beginner: typeof body.beginner === "boolean" ? body.beginner : undefined,
+    topic: typeof body.topic === "string" ? body.topic : undefined,
+    topicSource:
+      body.topicSource === "user" || body.topicSource === "alfred" ? body.topicSource : undefined,
+  });
+  if (result.kick) {
+    // Next user mic turn (or a short hush/restart) will carry scene/debrief context.
+    primeVerbatimSpeech(
+      body.action === "end"
+        ? "Practice over. I'll score that with an NVC rubric and give you feedback."
+        : "NVC practice is on. Let's begin.",
+    );
+  }
+  return c.json({ ok: true, practice: result.practice, kick: result.kick ?? null });
+});
+
+tokenRouter.get("/speech/nvc/hud", async (c) => {
+  const { getNvcHud } = await import("../lib/nvc-speech.js");
+  const active = getNvcHud();
+  if (!active) return c.json({ active: false });
+  return c.json({ active: true, display: active.display, spokenAt: active.spokenAt });
 });
 
 /**
@@ -79,19 +147,22 @@ tokenRouter.post("/speech/news-dig", async (c) => {
 
 /**
  * Typed chat turn without TTS (VOICE=live2 and local Talk composer).
- * Body: { text: string }
+ * Body: { text: string, modelId?: string }
  */
 tokenRouter.post("/speech/text-turn", async (c) => {
-  let body: { text?: string };
+  let body: { text?: string; modelId?: string; memoryScope?: { projectId?: string; mode?: "global" | "none" } };
   try {
-    body = (await c.req.json()) as { text?: string };
+    body = (await c.req.json()) as { text?: string; modelId?: string };
   } catch {
     return c.json({ error: "Invalid JSON" }, 400);
   }
   const text = body.text?.trim();
   if (!text) return c.json({ error: "text is required" }, 400);
   try {
-    const assistantText = await generateSilentTextReply(text);
+    const assistantText = await generateSilentTextReply(text, {
+      modelId: body.modelId,
+      memoryScope: body.memoryScope,
+    });
     return c.json({ assistantText, ok: true });
   } catch (err) {
     console.error("[speech] text-turn failed:", err);

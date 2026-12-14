@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alfred // interface</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+    <style>
+      :root { --bg:#0b0f14; --fg:#e8eef5; --muted:#8b9bb0; --line:#1c2733; --mint:#3dffc4; }
+      * { box-sizing: border-box; }
+      body { margin:0; min-height:100%; font-family:"IBM Plex Mono", ui-monospace, monospace; background: radial-gradient(900px 500px at 10% -10%, #163049 0%, transparent 55%), var(--bg); color:var(--fg); padding:2rem 1.25rem 3rem; }
+      main { width:min(42rem, 100%); margin:0 auto; }
+      h1, h2 { font-family:Syne, sans-serif; font-weight:800; letter-spacing:.04em; }
+      h1 { margin:0 0 .25rem; }
+      h2 { font-size:1rem; margin:1.6rem 0 .35rem; }
+      .sub { color:var(--muted); font-size:.8rem; line-height:1.45; }
+      label { display:block; margin:.7rem 0; padding:.8rem .9rem; border:1px solid var(--line); cursor:pointer; }
+      label:has(input:checked) { border-color:var(--mint); }
+      .kind { color:var(--mint); font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; }
+      input { margin-right:.45rem; }
+      select { display:block; width:100%; margin:.35rem 0 .8rem; padding:.45rem .55rem; font:inherit; color:var(--fg); background:#101820; border:1px solid var(--line); }
+      .slot { margin:.8rem 0 1rem; padding:.8rem .9rem; border:1px solid var(--line); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Interface</h1>
+      <p class="sub">Applies to Talk in this window and in the browser. The choice is saved on this Mac.</p>
+      <label>
+        <input type="radio" name="mode" value="simple" />
+        <span class="kind">Simple</span><br />
+        The current Talk screen. Controls stay in the top bar.
+      </label>
+      <label>
+        <input type="radio" name="mode" value="advanced" />
+        <span class="kind">Advanced</span><br />
+        A sidebar on the right holds History, New, Chat, Live, and the connection light. Under those, a live feed of what Alfred is doing, and the memory graph zoomed to the memory that just changed.
+      </label>
+      <h2>Look</h2>
+      <p class="sub">Dark tech is the current Talk screen. Dark basic is a plain chatbot: white type on black, with project folders down the side of chat. A light look for the whole app can come later.</p>
+      <label>
+        <input type="radio" name="appearance" value="dark-tech" />
+        <span class="kind">Dark tech</span><br />
+        The stylized uplink. Mint grid, display type, waveform.
+      </label>
+      <label>
+        <input type="radio" name="appearance" value="dark-basic" />
+        <span class="kind">Dark basic</span><br />
+        A simple chatbot. White on black. Chats live in project folders.
+      </label>
+      <h2>Providers</h2>
+      <p class="sub">The primary provider answers first, using its model below. When Venice hits the daily spend limit, Alfred continues the reply on the secondary provider. Pick a different provider for the secondary. Refresh Talk after saving so the chat model menu matches the primary model.</p>
+      <div class="slot">
+        <span class="kind">Primary</span>
+        <select id="primary-provider" aria-label="Primary provider"></select>
+        <select id="primary-model" aria-label="Primary model"></select>
+      </div>
+      <div class="slot">
+        <span class="kind">Secondary</span>
+        <select id="secondary-provider" aria-label="Secondary provider"></select>
+        <select id="secondary-model" aria-label="Secondary model"></select>
+      </div>
+    </main>
+    <script>
+      const KEY = "alfred.interface";
+      const LOOK_KEY = "alfred.appearance";
+      function select(mode) {
+        const chosen = mode === "advanced" ? "advanced" : "simple";
+        for (const input of document.querySelectorAll('input[name="mode"]')) {
+          input.checked = input.value === chosen;
+        }
+        localStorage.setItem(KEY, chosen);
+      }
+      select(localStorage.getItem(KEY));
+      fetch("/settings/interface/mode")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data && (data.mode === "advanced" || data.mode === "simple")) select(data.mode);
+        })
+        .catch(() => {});
+      for (const input of document.querySelectorAll('input[name="mode"]')) {
+        input.addEventListener("change", () => {
+          if (!input.checked) return;
+          select(input.value);
+          fetch("/settings/interface/mode", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ mode: input.value }),
+          }).catch(() => {});
+        });
+      }
+      function selectLook(value) {
+        const chosen = value === "dark-basic" ? "dark-basic" : "dark-tech";
+        for (const input of document.querySelectorAll('input[name="appearance"]')) {
+          input.checked = input.value === chosen;
+        }
+        localStorage.setItem(LOOK_KEY, chosen);
+      }
+      selectLook(localStorage.getItem(LOOK_KEY));
+      fetch("/settings/interface/appearance")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data && (data.appearance === "dark-basic" || data.appearance === "dark-tech")) {
+            selectLook(data.appearance);
+          }
+        })
+        .catch(() => {});
+      for (const input of document.querySelectorAll('input[name="appearance"]')) {
+        input.addEventListener("change", () => {
+          if (!input.checked) return;
+          selectLook(input.value);
+          fetch("/settings/interface/appearance", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ appearance: input.value }),
+          }).catch(() => {});
+        });
+      }
+      const PROVIDERS = [
+        ["venice", "Venice"],
+        ["openai", "OpenAI"],
+        ["xai", "xAI"],
+      ];
+      const CHAT_MODEL_KEY = "alfred.chatModel";
+      function fillProvider(select, selected) {
+        select.replaceChildren();
+        for (const [value, label] of PROVIDERS) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = label;
+          select.appendChild(option);
+        }
+        select.value = selected;
+      }
+      function fillModels(select, models, selected) {
+        select.replaceChildren();
+        for (const model of models) {
+          const option = document.createElement("option");
+          option.value = model.id;
+          option.textContent = model.label;
+          select.appendChild(option);
+        }
+        select.value = models.some((model) => model.id === selected) ? selected : models[0]?.id ?? "";
+      }
+      function saveProviders(catalog) {
+        const primaryProvider = document.getElementById("primary-provider").value;
+        const secondaryProvider = document.getElementById("secondary-provider").value;
+        const primaryModel = document.getElementById("primary-model").value;
+        const secondaryModel = document.getElementById("secondary-model").value;
+        localStorage.setItem(CHAT_MODEL_KEY, primaryModel);
+        fetch("/settings/interface/providers", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            primary: { provider: primaryProvider, model: primaryModel },
+            secondary: { provider: secondaryProvider, model: secondaryModel },
+          }),
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((saved) => {
+            if (!saved) return;
+            fillModels(document.getElementById("primary-model"), catalog[saved.primary.provider], saved.primary.model);
+            fillModels(
+              document.getElementById("secondary-model"),
+              catalog[saved.secondary.provider],
+              saved.secondary.model,
+            );
+          })
+          .catch(() => {});
+      }
+      fetch("/settings/interface/providers")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!data) return;
+          fillProvider(document.getElementById("primary-provider"), data.primary.provider);
+          fillProvider(document.getElementById("secondary-provider"), data.secondary.provider);
+          fillModels(document.getElementById("primary-model"), data.models[data.primary.provider], data.primary.model);
+          fillModels(
+            document.getElementById("secondary-model"),
+            data.models[data.secondary.provider],
+            data.secondary.model,
+          );
+          for (const id of ["primary-provider", "secondary-provider"]) {
+            document.getElementById(id).addEventListener("change", (event) => {
+              const which = id.startsWith("primary") ? "primary" : "secondary";
+              const provider = event.target.value;
+              fillModels(document.getElementById(which + "-model"), data.models[provider], "");
+              saveProviders(data.models);
+            });
+          }
+          for (const id of ["primary-model", "secondary-model"]) {
+            document.getElementById(id).addEventListener("change", () => saveProviders(data.models));
+          }
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>

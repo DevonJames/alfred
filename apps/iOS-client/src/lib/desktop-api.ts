@@ -17,6 +17,7 @@ import type {
   AudioNote,
   AudioNoteJob,
   AudioNotePhoto,
+  AudioNoteVideo,
   NoteUploadSession,
   ConversationTurn,
   AgendaBoard,
@@ -58,6 +59,8 @@ interface Options {
   query?: Record<string, string | number | undefined>;
   /** Set false for the retry pass so one failure can't loop. */
   retry?: boolean;
+  /** Skip JSON parsing — used for markdown reports and other plain-text bodies. */
+  asText?: boolean;
 }
 
 function buildUrl(baseUrl: string, path: string, query?: Options["query"]): string {
@@ -75,7 +78,7 @@ async function call<T>(path: string, options: Options = {}): Promise<T> {
     throw new ApiError("not_connected", "This phone hasn't found your Mac yet.", 0);
   }
 
-  const { method = "GET", body, form, query, retry = true } = options;
+  const { method = "GET", body, form, query, retry = true, asText = false } = options;
   const headers: Record<string, string> = {};
   if (context.deviceToken) headers.Authorization = `Bearer ${context.deviceToken}`;
   if (context.cloudToken) headers["X-Cloud-Token"] = `Bearer ${context.cloudToken}`;
@@ -137,6 +140,7 @@ async function call<T>(path: string, options: Options = {}): Promise<T> {
   }
 
   useConnection.getState().setMode(useConnection.getState().mode, null);
+  if (asText) return raw as T;
   if (!raw) return undefined as T;
 
   const envelope = parsed as { data?: unknown } | null;
@@ -467,7 +471,21 @@ export function interruptSession(reason = "user_barge_in") {
   });
 }
 
-export function sendTurn(text: string, opts: { sessionId?: string; source?: "voice" | "text" } = {}) {
+export function memorySettingsState() {
+  return call<{
+    projects?: Array<{ id: string; name: string }>;
+    embeddingProvider?: string;
+  }>("/settings/memory/state");
+}
+
+export function sendTurn(
+  text: string,
+  opts: {
+    sessionId?: string;
+    source?: "voice" | "text";
+    memoryScope?: { projectId?: string; mode?: "global" | "none" };
+  } = {},
+) {
   return call<Record<string, unknown>>("/api/conversation/turn", {
     method: "POST",
     body: {
@@ -477,6 +495,7 @@ export function sendTurn(text: string, opts: { sessionId?: string; source?: "voi
       source: opts.source ?? "text",
       channel: opts.source ?? "text",
       sessionId: opts.sessionId,
+      memoryScope: opts.memoryScope,
     },
   }).then((body): ChatTurnResponse => {
     const recentRaw = body.recentTurns ?? body.recent_turns;
@@ -788,6 +807,13 @@ export function getAudioNote(id: string) {
   return call<{ note: AudioNote }>(`/api/notes/${encodeURIComponent(id)}`).then((body) => body.note);
 }
 
+export function getNoteReport(id: string, view: "brief" | "expanded" = "brief") {
+  return call<string>(`/api/notes/${encodeURIComponent(id)}/report`, {
+    query: { view },
+    asText: true,
+  });
+}
+
 export function getAudioNoteJob(jobId: string) {
   return call<{ job: AudioNoteJob }>(`/api/notes/jobs/${encodeURIComponent(jobId)}`).then(
     (body) => body.job
@@ -798,6 +824,70 @@ export function retryAudioNoteDetails(id: string) {
   return call<{ note: AudioNote }>(`/api/notes/${encodeURIComponent(id)}/retry-details`, {
     method: "POST",
   }).then((body) => body.note);
+}
+
+export function expandAudioNoteDetails(id: string) {
+  return call<{ note: AudioNote }>(`/api/notes/${encodeURIComponent(id)}/expand-details`, {
+    method: "POST",
+  }).then((body) => body.note);
+}
+
+export function updateAudioNoteDetails(
+  id: string,
+  patch: {
+    title?: string;
+    summary?: string;
+    takeaways?: string[];
+    nextSteps?: Array<{ text: string; assignee?: string; dueDate?: string }>;
+    openQuestions?: string[];
+    attendees?: string[];
+    location?: string | null;
+    expandedSummary?: string | null;
+    expandedTakeaways?: string[];
+  },
+) {
+  return call<{ note: AudioNote }>(`/api/notes/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: patch,
+  }).then((body) => body.note);
+}
+
+export interface NoteBrief {
+  speech: string;
+  hash: string;
+  audioUrl: string;
+  mimeType: string;
+  byteLength: number;
+}
+
+export function createNoteBrief(id: string, view: "brief" | "expanded" = "brief") {
+  return call<{ brief: NoteBrief }>(`/api/notes/${encodeURIComponent(id)}/brief-me`, {
+    method: "POST",
+    body: { view },
+  }).then((body) => body.brief);
+}
+
+export function getNoteBriefAudioMeta(id: string, hash: string) {
+  return call<{
+    audio: {
+      filename: string;
+      mimeType: string;
+      byteLength: number;
+      totalChunks: number;
+      chunkSize: number;
+      hash: string;
+    };
+  }>(`/api/notes/${encodeURIComponent(id)}/brief-me/audio/meta`, {
+    query: { hash },
+  }).then((body) => body.audio);
+}
+
+export function getNoteBriefAudioChunk(id: string, hash: string, index: number) {
+  return call<{
+    chunk: { index: number; data: string; totalChunks: number; byteLength: number };
+  }>(`/api/notes/${encodeURIComponent(id)}/brief-me/audio/chunks/${index}`, {
+    query: { hash },
+  }).then((body) => body.chunk);
 }
 
 export function retryAudioNoteTranscript(id: string) {
@@ -814,6 +904,9 @@ export function createNoteUploadSession(opts: {
   template?: string;
   attendees?: string[];
   durationSeconds?: number;
+  expectedVideos?: number;
+  expectedAsides?: number;
+  projectId?: string;
 }) {
   return call<{ upload: NoteUploadSession }>("/api/notes/uploads", {
     method: "POST",
@@ -832,6 +925,32 @@ export function putNoteUploadChunk(uploadId: string, index: number, data: string
     `/api/notes/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`,
     { method: "PUT", body: { data } }
   ).then((body) => body.upload);
+}
+
+export function classifyAsideSignoff(
+  text: string,
+  recent: string[] = [],
+  scene: "meeting" | "talk" = "meeting",
+) {
+  return call<{ end: boolean }>("/api/notes/aside-signoff", {
+    method: "POST",
+    body: { text, recent, scene },
+  });
+}
+
+export function attachNoteAsides(
+  noteId: string,
+  asides: Array<{
+    offsetSeconds: number;
+    audioFileOffsetSeconds: number;
+    durationSeconds: number;
+    transcript: string;
+  }>,
+) {
+  return call<{ asides: unknown[] }>(`/api/notes/${encodeURIComponent(noteId)}/asides`, {
+    method: "POST",
+    body: { asides },
+  });
 }
 
 export function completeNoteUploadSession(uploadId: string) {
@@ -855,7 +974,14 @@ export function getNoteAudioMeta(id: string) {
 
 export function uploadNotePhoto(
   noteId: string,
-  opts: { image: string; filename: string; mimeType: string; offsetSeconds: number; capturedAt?: string },
+  opts: {
+    image: string;
+    filename: string;
+    mimeType: string;
+    offsetSeconds: number;
+    capturedAt?: string;
+    sourceVideoId?: string;
+  },
 ) {
   return call<{ photo: AudioNotePhoto }>(`/api/notes/${encodeURIComponent(noteId)}/photos`, {
     method: "POST",
@@ -885,6 +1011,84 @@ export function getNotePhotoChunk(noteId: string, photoId: string, index: number
   ).then((body) => body.chunk);
 }
 
+export function createNoteVideoUpload(
+  noteId: string,
+  opts: {
+    filename: string;
+    mimeType: string;
+    byteLength: number;
+    offsetSeconds: number;
+    durationSeconds: number;
+    audioFileOffsetSeconds: number;
+    capturedAt?: string;
+  },
+) {
+  return call<{ upload: NoteUploadSession }>(`/api/notes/${encodeURIComponent(noteId)}/videos`, {
+    method: "POST",
+    body: opts,
+  }).then((body) => body.upload);
+}
+
+export function getNoteVideoUpload(noteId: string, uploadId: string) {
+  return call<{ upload: NoteUploadSession }>(
+    `/api/notes/${encodeURIComponent(noteId)}/videos/uploads/${encodeURIComponent(uploadId)}`,
+  ).then((body) => body.upload);
+}
+
+export function putNoteVideoChunk(noteId: string, uploadId: string, index: number, data: string) {
+  return call<{ upload: NoteUploadSession }>(
+    `/api/notes/${encodeURIComponent(noteId)}/videos/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`,
+    { method: "PUT", body: { data } },
+  ).then((body) => body.upload);
+}
+
+export function completeNoteVideoUpload(noteId: string, uploadId: string) {
+  return call<{ video: AudioNoteVideo; upload: NoteUploadSession }>(
+    `/api/notes/${encodeURIComponent(noteId)}/videos/uploads/${encodeURIComponent(uploadId)}/complete`,
+    { method: "POST" },
+  );
+}
+
+export function uploadNoteVideo(
+  noteId: string,
+  opts: {
+    video: string;
+    filename: string;
+    mimeType: string;
+    offsetSeconds: number;
+    durationSeconds: number;
+    audioFileOffsetSeconds: number;
+    capturedAt?: string;
+  },
+) {
+  return call<{ video: AudioNoteVideo }>(`/api/notes/${encodeURIComponent(noteId)}/videos/direct`, {
+    method: "POST",
+    body: opts,
+  }).then((body) => body.video);
+}
+
+export function getNoteVideoMeta(noteId: string, videoId: string) {
+  return call<{
+    video: {
+      filename: string;
+      mimeType: string;
+      byteLength: number;
+      totalChunks: number;
+      chunkSize: number;
+    };
+  }>(`/api/notes/${encodeURIComponent(noteId)}/videos/${encodeURIComponent(videoId)}/meta`).then(
+    (body) => body.video,
+  );
+}
+
+export function getNoteVideoChunk(noteId: string, videoId: string, index: number) {
+  return call<{
+    chunk: { index: number; data: string; totalChunks: number; byteLength: number };
+  }>(
+    `/api/notes/${encodeURIComponent(noteId)}/videos/${encodeURIComponent(videoId)}/chunks/${index}`,
+  ).then((body) => body.chunk);
+}
+
 export function getNoteAudioChunk(id: string, index: number) {
   return call<{
     chunk: { index: number; data: string; totalChunks: number; byteLength: number };
@@ -898,8 +1102,11 @@ export function createAudioNoteFromFile(opts: {
   title?: string;
   template?: string;
   attendees?: string[];
+  projectId?: string;
   durationSeconds?: number;
   durationMode: "short" | "long";
+  expectedVideos?: number;
+  expectedAsides?: number;
 }) {
   const form = new FormData();
   form.append("audio", {
@@ -909,9 +1116,16 @@ export function createAudioNoteFromFile(opts: {
   } as unknown as Blob);
   if (opts.template) form.append("template", opts.template);
   if (opts.title?.trim()) form.append("title", opts.title.trim());
+  if (opts.projectId?.trim()) form.append("projectId", opts.projectId.trim());
   if (opts.attendees?.length) form.append("attendees", JSON.stringify(opts.attendees));
   if (opts.durationSeconds && opts.durationSeconds > 0) {
     form.append("durationSeconds", String(Math.round(opts.durationSeconds)));
+  }
+  if (opts.expectedVideos && opts.expectedVideos > 0) {
+    form.append("expectedVideos", String(Math.round(opts.expectedVideos)));
+  }
+  if (opts.expectedAsides && opts.expectedAsides > 0) {
+    form.append("expectedAsides", String(Math.round(opts.expectedAsides)));
   }
 
   const path = opts.durationMode === "long" ? "/api/notes/from-audio-async" : "/api/notes/from-audio";
@@ -1043,8 +1257,24 @@ export function deleteAgendaEvent(id: string) {
 }
 
 export function getAgendaBlocks(date?: string) {
-  return call<{ date: string; blocks: AgendaTimeBlock[] }>("/api/agenda/blocks", {
+  return call<{
+    date: string;
+    blocks: AgendaTimeBlock[];
+    temporarilyDisabled?: boolean;
+  }>("/api/agenda/blocks", {
     query: { date },
+  });
+}
+
+/** Pause or resume nesting Agenda events into time blocks without editing the block list. */
+export function setAgendaBlocksTemporarilyDisabled(temporarilyDisabled: boolean) {
+  return call<{
+    ok: boolean;
+    blocks: AgendaTimeBlock[];
+    temporarilyDisabled: boolean;
+  }>("/api/agenda/blocks", {
+    method: "PUT",
+    body: { temporarilyDisabled },
   });
 }
 
@@ -1192,6 +1422,14 @@ export function getSettings() {
 export function patchSettings(patch: {
   privacyMode?: DesktopSettings["privacyMode"];
   voiceMode?: DesktopSettings["voiceMode"];
+  modelMode?: "cloud" | "local";
 }) {
   return call<{ settings: DesktopSettings }>("/api/settings", { method: "PATCH", body: patch });
+}
+
+export function requestNvcLiveHelp(text: string) {
+  return call<{ text: string; audioBase64?: string }>("/api/nvc/live-help", {
+    method: "POST",
+    body: { text },
+  });
 }

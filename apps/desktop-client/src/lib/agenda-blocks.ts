@@ -25,6 +25,15 @@ export interface AgendaBlocksFile {
   blocks: AgendaTimeBlock[];
   /** Calendar events created by placing a reminder. The next one in that block starts after these. */
   placed: string[];
+  /**
+   * When true, Agenda treats the day as a flat event list (vacation / travel).
+   * Block definitions are kept so they can be turned back on without re-entering them.
+   */
+  temporarilyDisabled?: boolean;
+}
+
+export function agendaBlocksTemporarilyDisabled(file: AgendaBlocksFile): boolean {
+  return file.temporarilyDisabled === true;
 }
 
 export interface BusySpan {
@@ -169,16 +178,37 @@ export async function loadAgendaBlocks(profileId?: string): Promise<AgendaBlocks
     return {
       blocks: blocks.map((block) => ({ ...block, categoryIds: categoryIdsOf(block?.categoryIds) })),
       placed: Array.isArray(raw?.placed) ? raw.placed.filter((id) => typeof id === "string") : [],
+      temporarilyDisabled: raw?.temporarilyDisabled === true,
     };
   } catch {
-    return { blocks: [], placed: [] };
+    return { blocks: [], placed: [], temporarilyDisabled: false };
   }
 }
 
 export async function saveAgendaBlocks(file: AgendaBlocksFile, profileId?: string): Promise<void> {
   const target = agendaBlocksPath(profileId);
   await mkdir(path.dirname(target), { recursive: true });
-  await writeFile(target, `${JSON.stringify(file, null, 2)}\n`, "utf8");
+  const payload: AgendaBlocksFile = {
+    blocks: file.blocks,
+    placed: file.placed,
+    temporarilyDisabled: file.temporarilyDisabled === true,
+  };
+  await writeFile(target, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+}
+
+/** Merge a partial blocks update while preserving placed reminder ids. */
+export function applyAgendaBlocksUpdate(
+  existing: AgendaBlocksFile,
+  input: { blocks?: AgendaTimeBlock[]; temporarilyDisabled?: boolean },
+): AgendaBlocksFile {
+  return {
+    blocks: input.blocks ?? existing.blocks,
+    placed: existing.placed,
+    temporarilyDisabled:
+      typeof input.temporarilyDisabled === "boolean"
+        ? input.temporarilyDisabled
+        : existing.temporarilyDisabled === true,
+  };
 }
 
 /** Normalize a client/time-block payload, or null if required fields are missing. */

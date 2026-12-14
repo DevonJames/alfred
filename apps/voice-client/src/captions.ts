@@ -1,8 +1,15 @@
 import type { BriefingDisplay } from "./briefing-hud.js";
+import type { NvcRubricDisplay } from "./nvc-hud.js";
 import { markdownToHtml, stripMarkdown } from "./markdown.js";
 
 export type CaptionMessage =
-  | { type: "start"; text: string; display?: BriefingDisplay }
+  | {
+      type: "start";
+      text: string;
+      display?: BriefingDisplay;
+      nvcDisplay?: NvcRubricDisplay;
+      layout?: "briefing" | "nvc-rubric";
+    }
   | { type: "reveal"; text: string }
   | { type: "end"; reason?: string };
 
@@ -200,7 +207,12 @@ export function parseCaptionPayload(data: Uint8Array): CaptionMessage | undefine
     if (raw.type === "start" && typeof raw.text === "string") {
       const msg: CaptionMessage = { type: "start", text: raw.text };
       if (raw.layout === "briefing" && raw.display && typeof raw.display === "object") {
-        msg.display = raw.display;
+        msg.display = raw.display as BriefingDisplay;
+        msg.layout = "briefing";
+      }
+      if (raw.layout === "nvc-rubric" && raw.display && typeof raw.display === "object") {
+        msg.nvcDisplay = raw.display as unknown as NvcRubricDisplay;
+        msg.layout = "nvc-rubric";
       }
       return msg;
     }

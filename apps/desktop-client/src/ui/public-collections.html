@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@__HANDLE__ — public collections</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg0: #0e1210;
+        --ink: #e7eee6;
+        --muted: #93a094;
+        --line: #334038;
+        --brass: #c4a35a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+        background: #0e1210;
+        color: var(--ink);
+        font-family: "DM Sans", system-ui, sans-serif;
+      }
+      main {
+        max-width: 40rem;
+        margin: 0 auto;
+        padding: 3rem 1.25rem 4rem;
+      }
+      h1 {
+        font-family: Fraunces, Georgia, serif;
+        font-weight: 500;
+        font-size: 1.8rem;
+        margin: 0 0 0.35rem;
+      }
+      h1 span {
+        color: var(--brass);
+      }
+      .lead {
+        color: var(--muted);
+        margin: 0 0 1.75rem;
+        line-height: 1.45;
+      }
+      ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      li {
+        border-top: 1px solid var(--line);
+        padding: 1rem 0;
+      }
+      li.empty-list {
+        color: var(--muted);
+      }
+      a {
+        color: var(--ink);
+        text-decoration: none;
+      }
+      a:hover strong {
+        color: var(--brass);
+      }
+      li p {
+        margin: 0.35rem 0 0;
+        color: var(--muted);
+        font-size: 0.92rem;
+        line-height: 1.4;
+      }
+      li p.url {
+        color: var(--brass);
+        word-break: break-all;
+        font-size: 0.8rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1><span>@__HANDLE__</span> public collections</h1>
+      <p class="lead">Selected memories from this Alfred graph, published on purpose.</p>
+      <ul>
+        __LIST__
+      </ul>
+    </main>
+  </body>
+</html>

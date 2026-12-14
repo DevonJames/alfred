@@ -146,9 +146,16 @@
       </div>
 
       <p class="hint">
-        In the Alfred iOS app, choose <strong>Scan QR</strong> (or use the Camera app if the app
-        handles <code>alfred://claim</code> links). Manual entry still works below.
+        Scan the code from a phone. On a computer, copy the claim link and paste it into the other app.
       </p>
+
+      <div class="field">
+        <div class="label">Claim link</div>
+        <div class="value">
+          <span id="claimUri">{{CLAIM_URI}}</span>
+          <button class="copy" type="button" data-copy="claimUri">Copy</button>
+        </div>
+      </div>
 
       <div class="field">
         <div class="label">Desktop Client ID</div>

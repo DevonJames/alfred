@@ -10,11 +10,16 @@ import {
   relationshipRecallHits,
   resolveRecordName,
 } from "./relationship-recall.js";
+import { searchFtsOffThread } from "./fts-parallel.js";
+import { fuseRrf, RRF_RELATIONSHIP_WEIGHT } from "../retrieval-rrf.js";
+import type { MemoryScope } from "../projects.js";
 
 export interface RetrievalDeps {
   packages: PackageStore;
   sqlite: SqliteMemoryIndex;
   providerId: string;
+  /** Started before the sqlite lock so the embedding request overlaps index reads. */
+  vectorPromise?: Promise<Array<{ recordId: string }>>;
 }
 
 /**
@@ -28,134 +33,111 @@ export async function retrieveMemories(
   deps: RetrievalDeps,
 ): Promise<NormalizedMemoryItem[]> {
   const limit = query.limit ?? 8;
+  const scope = query.memoryScope as MemoryScope | undefined;
   const fts = new FtsIndex(deps.sqlite);
   const graph = new GraphIndex(deps.sqlite);
+  const visible = (ids: string[]) => deps.sqlite.filterToScope(ids, scope);
+  deps.sqlite.open().exec("PRAGMA wal_checkpoint(PASSIVE);");
+  const ftsPromise = searchFtsOffThread(deps.sqlite.dbPath, query.text, limit * 4);
 
-  const scores = new Map<string, number>();
-  const bump = (id: string, score: number) => {
-    scores.set(id, Math.max(scores.get(id) ?? 0, score));
-  };
+  const relationshipIds = visible(
+    (await relationshipRecallHits(query.text, deps))
+      .sort((a, b) => b.score - a.score)
+      .map((hit) => hit.id),
+  );
 
-  // Relationship recall first so employer/boss/home facts outrank ask-turns
-  for (const hit of await relationshipRecallHits(query.text, deps)) {
-    bump(hit.id, hit.score);
+  const ftsOffThread = await ftsPromise;
+  const localFtsIds = fts.search(query.text, limit * 4).map((hit) => hit.recordId);
+  const ftsIds = visible([
+    ...new Set([...(ftsOffThread ?? []).map((hit) => hit.record_id), ...localFtsIds]),
+  ]);
+
+  const nameIds: string[] = [];
+  for (const name of extractProperNames(query.text)) {
+    for (const row of deps.sqlite.findByName(name)) nameIds.push(row.id);
   }
-
-  // Lexical
-  for (const hit of fts.search(query.text, limit * 3)) {
-    bump(hit.recordId, 0.4 + hit.score * 0.4);
-  }
-
-  // Entity name seeds (e.g. "Sarah")
-  const nameTokens = extractProperNames(query.text);
-  const seedIds: string[] = [];
-  for (const name of nameTokens) {
-    for (const row of deps.sqlite.findByName(name)) {
-      bump(row.id, 0.75);
-      seedIds.push(row.id);
-    }
-  }
-
-  // Also seed from top FTS hits
-  for (const [id] of [...scores.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)) {
-    seedIds.push(id);
-  }
-
-  if (seedIds.length) {
-    const walk = graph.expand(seedIds, 2);
-    for (const nodeId of walk.nodeIds) {
-      bump(nodeId, (scores.get(nodeId) ?? 0.2) + 0.15);
-    }
-
-    // Prefer products/episodes connected to person seeds for wine-style queries
+  const seeds = [...new Set([...nameIds, ...ftsIds.slice(0, 5), ...relationshipIds.slice(0, 3)])];
+  const graphIds: string[] = [];
+  if (seeds.length) {
+    const walk = graph.expand(seeds, 2);
+    const neighborScore = new Map<string, number>();
+    const add = (id: string, score: number) => {
+      neighborScore.set(id, (neighborScore.get(id) ?? 0) + score);
+    };
+    for (const nodeId of walk.nodeIds) add(nodeId, 0.15);
     if (isEpisodicProductQuery(query.text)) {
       for (const edge of walk.edges) {
         const src = deps.sqlite.getRecord(edge.source_id);
         const tgt = deps.sqlite.getRecord(edge.target_id);
         if (src?.record_type === "Episode" || tgt?.record_type === "Episode") {
-          bump(edge.source_id, (scores.get(edge.source_id) ?? 0) + 0.2);
-          bump(edge.target_id, (scores.get(edge.target_id) ?? 0) + 0.2);
+          add(edge.source_id, 0.2);
+          add(edge.target_id, 0.2);
         }
         if (
           src?.record_type === "Entity" &&
-          /product|wine|product/i.test(src.schema_type ?? src.search_text ?? "")
+          /product|wine/i.test(src.schema_type ?? src.search_text ?? "")
         ) {
-          bump(src.id, (scores.get(src.id) ?? 0) + 0.35);
+          add(src.id, 0.35);
         }
         if (
           tgt?.record_type === "Entity" &&
           /product|wine/i.test(tgt.schema_type ?? tgt.search_text ?? "")
         ) {
-          bump(tgt.id, (scores.get(tgt.id) ?? 0) + 0.35);
+          add(tgt.id, 0.35);
         }
         if (/(involved|served|consumed|likes)/i.test(edge.predicate)) {
-          bump(edge.target_id, (scores.get(edge.target_id) ?? 0) + 0.25);
-          bump(edge.source_id, (scores.get(edge.source_id) ?? 0) + 0.1);
+          add(edge.target_id, 0.25);
+          add(edge.source_id, 0.1);
         }
       }
     }
+    const rankedNeighbors = [...neighborScore.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+    graphIds.push(...visible([...nameIds, ...rankedNeighbors]));
   }
+
+  const vectorIds = visible((await (deps.vectorPromise ?? Promise.resolve([]))).map((hit) => hit.recordId));
+
+  const scores = fuseRrf([
+    { ids: relationshipIds, weight: RRF_RELATIONSHIP_WEIGHT },
+    { ids: ftsIds },
+    { ids: graphIds },
+    { ids: vectorIds },
+  ]);
+
+  const bump = (id: string, amount: number) => {
+    if (!scores.has(id)) scores.set(id, amount);
+    else scores.set(id, (scores.get(id) ?? 0) + amount);
+  };
+  const bumpRows = (needle: string, amount: number) => {
+    for (const row of deps.sqlite.findBySearchSubstring(needle, 40)) bump(row.id, amount);
+  };
 
   if (isXSourceQuery(query.text)) {
-    for (const row of deps.sqlite.findBySearchSubstring("x.com", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.25);
-    }
-    for (const row of deps.sqlite.findBySearchSubstring("twitter", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.2);
-    }
+    bumpRows("x.com", 0.004);
+    bumpRows("twitter", 0.003);
   }
-
   if (isYouTubeSourceQuery(query.text)) {
-    for (const row of deps.sqlite.findBySearchSubstring("youtube", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.25);
-    }
-    for (const row of deps.sqlite.findBySearchSubstring("video", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.15);
-    }
+    bumpRows("youtube", 0.004);
+    bumpRows("video", 0.002);
   }
-
   if (isDocsSourceQuery(query.text)) {
-    for (const row of deps.sqlite.findBySearchSubstring("docs_folder", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.3);
-    }
-    for (const row of deps.sqlite.findBySearchSubstring("documentation", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.2);
-    }
+    bumpRows("docs_folder", 0.004);
+    bumpRows("documentation", 0.003);
   }
-
   if (isDocumentUploadQuery(query.text)) {
-    for (const row of deps.sqlite.findBySearchSubstring("document_upload", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.3);
-    }
-    for (const row of deps.sqlite.findBySearchSubstring("pdf", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.15);
-    }
+    bumpRows("document_upload", 0.004);
+    bumpRows("pdf", 0.002);
   }
-
   if (isPhotoUploadQuery(query.text)) {
-    for (const row of deps.sqlite.findBySearchSubstring("photo_upload", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.3);
-    }
-    for (const row of deps.sqlite.findBySearchSubstring("ocr", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.15);
-    }
+    bumpRows("photo_upload", 0.004);
+    bumpRows("ocr", 0.002);
   }
-
   if (isAudioNoteQuery(query.text)) {
-    for (const row of deps.sqlite.findBySearchSubstring("audio_note", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.3);
-    }
-    for (const row of deps.sqlite.findBySearchSubstring("audio note", 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.2);
-    }
+    bumpRows("audio_note", 0.004);
+    bumpRows("audio note", 0.003);
   }
-
   const noteHint = extractNoteHint(query.text);
-  if (noteHint) {
-    for (const row of deps.sqlite.findBySearchSubstring(noteHint, 40)) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.3);
-    }
-  }
+  if (noteHint) bumpRows(noteHint, 0.004);
 
   const window = parseLearnedAtWindow(query.text);
   if (window) {
@@ -163,24 +145,22 @@ export async function retrieveMemories(
       window.field === "published"
         ? deps.sqlite.listByValidFromRange(window.start.toISOString(), window.end.toISOString())
         : deps.sqlite.listByLearnedAtRange(window.start.toISOString(), window.end.toISOString());
-    for (const row of rows) {
-      bump(row.id, (scores.get(row.id) ?? 0) + 0.35);
-    }
+    for (const row of rows) bump(row.id, 0.005);
   }
-
-  // Structured fallback: all entities matching wine-ish tokens
   if (/\bwine\b/i.test(query.text)) {
     for (const row of deps.sqlite.listByType("Entity", 50)) {
-      if (/wine|barolo|vino/i.test(row.search_text ?? row.name ?? "")) {
-        bump(row.id, (scores.get(row.id) ?? 0) + 0.3);
-      }
+      if (/wine|barolo|vino/i.test(row.search_text ?? row.name ?? "")) bump(row.id, 0.004);
     }
   }
 
-  const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
+  const ranked = visible(
+    [...scores.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id),
+  ).slice(0, limit);
+  const scoreOf = new Map(scores);
 
   const items: NormalizedMemoryItem[] = [];
-  for (const [id, relevance] of ranked) {
+  for (const id of ranked) {
+    const relevance = scoreOf.get(id) ?? 0;
     const logicalId = id.startsWith("did:memory:")
       ? id.slice("did:memory:".length)
       : id;

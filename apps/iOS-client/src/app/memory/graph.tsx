@@ -13,7 +13,8 @@ import {
   Search,
   X,
 } from "lucide-react-native";
-import { useMemo, useState } from "react";
+import { Image } from "expo-image";
+import { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -45,6 +46,8 @@ import {
   updateGraphNode,
 } from "@/lib/desktop-api";
 import { filterGraph, typeColor } from "@/lib/memory-graph-sim";
+import { visibleNotePhoto } from "@/lib/note-photo";
+import type { AudioNotePhoto } from "@/lib/types";
 
 const TYPE_FILTERS = [
   { key: "Entity", label: "Entities" },
@@ -148,6 +151,13 @@ export default function MemoryGraphScreen() {
   }, [graph.data, query, queryB, types]);
 
   const stats = graph.data?.stats;
+  const notePhotos = useMemo(
+    () =>
+      (detail.data?.notePhotos?.length
+        ? detail.data.notePhotos
+        : photosFromGraphRevision(detail.data?.revision)),
+    [detail.data],
+  );
   const detailText = useMemo(() => {
     const rev = detail.data?.revision;
     if (!rev) return detail.data?.index?.search_text ?? "";
@@ -388,6 +398,10 @@ export default function MemoryGraphScreen() {
             </Text>
           ) : null}
 
+          {notePhotos.length > 0 && focusId ? (
+            <GraphNoteStills noteId={focusId} photos={notePhotos} />
+          ) : null}
+
           {(detail.data?.neighbors?.length ?? 0) > 0 ? (
             <>
               <Label>Connections</Label>
@@ -501,6 +515,60 @@ export default function MemoryGraphScreen() {
         </Text>
       )}
     </View>
+  );
+}
+
+function photosFromGraphRevision(
+  revision: { type?: string; schema?: Record<string, unknown>; provenance?: unknown } | null | undefined,
+): AudioNotePhoto[] {
+  if (!revision) return [];
+  const schema = (revision.schema ?? {}) as Record<string, unknown>;
+  const provenance = (revision.provenance ?? {}) as { sourceType?: string };
+  const isNote =
+    revision.type === "Episode" &&
+    (provenance.sourceType === "audio_note" ||
+      (schema["@type"] === "Event" && typeof schema.transcript === "string"));
+  if (!isNote || !Array.isArray(schema.photos)) return [];
+  return schema.photos.filter((item): item is AudioNotePhoto => {
+    return !!item && typeof item === "object" && typeof (item as AudioNotePhoto).id === "string";
+  });
+}
+
+function GraphNoteStills({ noteId, photos }: { noteId: string; photos: AudioNotePhoto[] }) {
+  const [uris, setUris] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      for (const photo of photos) {
+        try {
+          const next = await visibleNotePhoto(noteId, photo.id);
+          if (!cancelled) setUris((current) => ({ ...current, [photo.id]: next.uri }));
+        } catch {
+          // stills still show a caption if the image cannot download yet
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId, photos]);
+
+  return (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={styles.stills}
+    >
+      {photos.map((photo) => (
+        <View key={photo.id} style={styles.still}>
+          {uris[photo.id] ? <Image source={{ uri: uris[photo.id] }} style={styles.stillImage} /> : null}
+          <Text style={styles.stillMeta} numberOfLines={2}>
+            {photo.filename || "Still"}
+          </Text>
+        </View>
+      ))}
+    </ScrollView>
   );
 }
 
@@ -732,5 +800,23 @@ const styles = StyleSheet.create({
     color: FAINT,
     letterSpacing: 0.6,
     textTransform: "uppercase",
+  },
+  stills: {
+    gap: 8,
+    paddingVertical: 8,
+  },
+  still: {
+    width: 112,
+    gap: 4,
+  },
+  stillImage: {
+    width: 112,
+    height: 84,
+    borderRadius: 8,
+    backgroundColor: "#0a0d0b",
+  },
+  stillMeta: {
+    fontSize: 11,
+    color: MUTED,
   },
 });

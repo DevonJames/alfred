@@ -7,6 +7,7 @@ export type HistorySummary = {
   stack?: string;
   preview: string;
   messageCount: number;
+  projectId?: string | null;
 };
 
 export type HistoryMessage = {
@@ -33,6 +34,7 @@ export class HistoryDrawer {
   private open = false;
   private activeId: string | null = null;
   private items: HistorySummary[] = [];
+  private listListener: ((items: HistorySummary[], activeId: string | null) => void) | null = null;
 
   constructor(
     private readonly root: HTMLElement,
@@ -55,6 +57,14 @@ export class HistoryDrawer {
 
   getActiveId(): string | null {
     return this.activeId;
+  }
+
+  getItems(): HistorySummary[] {
+    return this.items;
+  }
+
+  setListListener(listener: (items: HistorySummary[], activeId: string | null) => void): void {
+    this.listListener = listener;
   }
 
   setOpen(next: boolean): void {
@@ -80,6 +90,7 @@ export class HistoryDrawer {
       this.items = data.conversations ?? [];
       this.activeId = data.activeId ?? null;
       this.renderList();
+      this.listListener?.(this.items, this.activeId);
     } catch (err) {
       console.warn("[voice-client] history list failed", err);
       this.listEl.innerHTML = `<p class="history-empty">Couldn't load history.</p>`;
@@ -107,14 +118,49 @@ export class HistoryDrawer {
     }
   }
 
-  async prepareNew(): Promise<void> {
+  async prepareNew(projectId?: string | null): Promise<void> {
     try {
-      await fetch(this.apiPath("/api/conversations/new"), { method: "POST" });
+      await fetch(this.apiPath("/api/conversations/new"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId: projectId ?? null }),
+      });
       this.activeId = null;
       this.onNew();
       if (this.open) void this.refresh();
     } catch (err) {
       console.warn("[voice-client] new conversation failed", err);
+    }
+  }
+
+  async startNew(projectId: string | null): Promise<void> {
+    try {
+      const res = await fetch(this.apiPath("/api/conversations/active"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ forceNew: true, projectId }),
+      });
+      if (!res.ok) throw new Error(`new chat failed (${res.status})`);
+      const data = (await res.json()) as { conversation?: { id: string } };
+      this.activeId = data.conversation?.id ?? null;
+      this.onNew();
+      await this.refresh();
+    } catch (err) {
+      console.warn("[voice-client] start new chat failed", err);
+    }
+  }
+
+  async assignProject(id: string, projectId: string | null): Promise<void> {
+    try {
+      const res = await fetch(this.apiPath(`/api/conversations/${encodeURIComponent(id)}/project`), {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId }),
+      });
+      if (!res.ok) throw new Error(`move failed (${res.status})`);
+      await this.refresh();
+    } catch (err) {
+      console.warn("[voice-client] assign project failed", err);
     }
   }
 
@@ -135,6 +181,10 @@ export class HistoryDrawer {
     }
   }
 
+  resume(id: string): Promise<void> {
+    return this.select(id);
+  }
+
   private async select(id: string): Promise<void> {
     try {
       const res = await fetch(this.apiPath("/api/conversations/active"), {
@@ -149,6 +199,7 @@ export class HistoryDrawer {
       this.activeId = data.conversation?.id ?? id;
       this.onSelect(this.activeId, data.conversation?.messages ?? []);
       this.renderList();
+      this.listListener?.(this.items, this.activeId);
     } catch (err) {
       console.warn("[voice-client] resume conversation failed", err);
     }

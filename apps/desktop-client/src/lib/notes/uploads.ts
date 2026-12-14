@@ -21,6 +21,9 @@ export interface NoteUpload {
   template?: string;
   attendees?: unknown;
   durationSeconds?: number;
+  expectedVideos?: number;
+  expectedAsides?: number;
+  projectId?: string;
   chunkSize: number;
   totalChunks: number;
   received: number[];
@@ -73,6 +76,9 @@ export async function createNoteUpload(opts: {
   template?: string;
   attendees?: unknown;
   durationSeconds?: number;
+  expectedVideos?: number;
+  expectedAsides?: number;
+  projectId?: string;
   profileId?: string;
 }): Promise<NoteUpload> {
   const byteLength = Math.floor(Number(opts.byteLength));
@@ -95,6 +101,9 @@ export async function createNoteUpload(opts: {
     template: opts.template,
     attendees: opts.attendees,
     durationSeconds: opts.durationSeconds,
+    expectedVideos: opts.expectedVideos,
+    expectedAsides: opts.expectedAsides,
+    projectId: opts.projectId?.trim() || undefined,
     chunkSize,
     totalChunks: Math.ceil(byteLength / chunkSize),
     received: [],
@@ -207,6 +216,9 @@ async function runCompleteNoteUpload(
       template: upload.template,
       attendees: upload.attendees,
       durationSeconds: upload.durationSeconds,
+      expectedVideos: upload.expectedVideos,
+      expectedAsides: upload.expectedAsides,
+      projectId: upload.projectId,
       profileId,
     });
     for (let index = 0; index < upload.totalChunks; index += 1) {

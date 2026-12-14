@@ -83,6 +83,24 @@ function openaiKey(): string | undefined {
 }
 
 async function completeJson(prompt: string): Promise<Record<string, unknown> | null> {
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  let local: string | undefined;
+  try {
+    local = await completeChatIfLocal({
+      messages: [{ role: "user", content: prompt }],
+      json: true,
+      temperature: 0,
+    });
+  } catch {
+    return null;
+  }
+  if (local !== undefined) {
+    try {
+      return JSON.parse(local.match(/\{[\s\S]*\}/)?.[0] || local) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
   const grok = grokKey();
   const openai = openaiKey();
   const attempts = [

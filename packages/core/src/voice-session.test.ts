@@ -614,7 +614,70 @@ describe("parseUiCommand", () => {
     ).toEqual({ type: "mute", muted: true });
     expect(
       parseUiCommand(encode({ v: 1, channel: "alfred.control", type: "text", text: "hello" })),
-    ).toEqual({ type: "text", text: "hello" });
+    ).toEqual({ type: "text", text: "hello", speak: false });
+    expect(
+      parseUiCommand(
+        encode({ v: 1, channel: "alfred.control", type: "model", modelId: "grok-4.6" }),
+      ),
+    ).toEqual({ type: "model", modelId: "grok-4.6" });
+    expect(
+      parseUiCommand(
+        encode({
+          v: 1,
+          channel: "alfred.control",
+          type: "text",
+          text: "hello",
+          modelId: "gpt-5.6-sol",
+        }),
+      ),
+    ).toEqual({ type: "text", text: "hello", speak: false, modelId: "gpt-5.6-sol" });
+    expect(
+      parseUiCommand(
+        encode({
+          v: 1,
+          channel: "alfred.control",
+          type: "nvc",
+          action: "help",
+          topic: "You never listen to me.",
+        }),
+      ),
+    ).toEqual({
+      type: "nvc",
+      action: "help",
+      topic: "You never listen to me.",
+      topicSource: "user",
+    });
+    expect(
+      parseUiCommand(
+        encode({
+          v: 1,
+          channel: "alfred.control",
+          type: "nvc",
+          action: "start",
+          mode: "live",
+        }),
+      ),
+    ).toEqual({ type: "nvc", action: "start", mode: "live" });
+    expect(
+      parseUiCommand(
+        encode({
+          v: 1,
+          channel: "alfred.control",
+          type: "nvc",
+          action: "start",
+          mode: "me-practice",
+          heat: "mild",
+          topic: "dishes",
+        }),
+      ),
+    ).toEqual({
+      type: "nvc",
+      action: "start",
+      mode: "me-practice",
+      heat: "mild",
+      topic: "dishes",
+      topicSource: "user",
+    });
   });
 
   it("rejects other topics and malformed payloads", () => {
@@ -684,6 +747,14 @@ describe("VoiceSessionController chat layout and text turns", () => {
     expect(media.captions.some((c) => c.type === "end")).toBe(true);
     const revealed = media.captions.filter((c) => c.type === "reveal");
     expect(revealed.at(-1)).toMatchObject({ type: "reveal", text: "Silent typed reply." });
+    await voice.stop();
+  });
+
+  it("passes the selected chat model into generateStream", async () => {
+    const { voice, llm } = await setup();
+    voice.handleUiCommand({ type: "model", modelId: "gpt-5.6-sol" });
+    await voice.handleUserText("Hi there");
+    expect(llm.lastRequest?.model).toBe("gpt-5.6-sol");
     await voice.stop();
   });
 

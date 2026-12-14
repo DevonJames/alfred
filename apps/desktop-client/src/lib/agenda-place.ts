@@ -165,6 +165,13 @@ export async function placeReminderInBlock(input: {
   const zone = agendaTimeZone();
   const today = dateKeyInZone(new Date(), zone);
   const stored = await loadAgendaBlocks(profileId());
+  if (stored.temporarilyDisabled === true) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "Time blocks are temporarily disabled. Turn them back on in Agenda → Time blocks." },
+    };
+  }
   const block = stored.blocks.find((item) => item.id === blockId);
   if (!block) {
     return { ok: false, status: 400, body: { error: "That time block is gone. Set it up again." } };

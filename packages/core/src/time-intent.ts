@@ -1,3 +1,5 @@
+import { isChatUtterance } from "./lookup-gate.js";
+
 export type TimeIntent = {
   kind: "time" | "date";
   place?: string;
@@ -29,7 +31,9 @@ export function looksLikeTimeTask(text: string): boolean {
  */
 export function parseTimeIntent(text: string): TimeIntent | null {
   const raw = text.trim();
-  if (!raw || TALKING_ABOUT_TOOL.test(raw) || NOT_THE_CLOCK.test(raw)) return null;
+  if (!raw || isChatUtterance(raw) || TALKING_ABOUT_TOOL.test(raw) || NOT_THE_CLOCK.test(raw)) {
+    return null;
+  }
   const wantsTime = TIME_ASK.test(raw);
   const wantsDate = DATE_ASK.test(raw);
   if (!wantsTime && !wantsDate) return null;

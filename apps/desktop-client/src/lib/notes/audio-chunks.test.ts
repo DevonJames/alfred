@@ -10,6 +10,8 @@ import {
   resolveFfmpeg,
   shouldChunkAudio,
   splitAudioForStt,
+  stitchInsertPlan,
+  stitchVideoAudioClips,
 } from "./audio-chunks.js";
 
 const execFileAsync = promisify(execFile);
@@ -70,5 +72,73 @@ describe("audio note chunking", () => {
     expect(split.chunks.length).toBeGreaterThanOrEqual(3);
     expect(split.chunks[0]?.mimeType).toBe("audio/wav");
     expect(split.chunks[0]?.bytes.length).toBeGreaterThan(1000);
+  }, 30_000);
+
+  it("plans video inserts from file offsets and shifts later clips", () => {
+    const plan = stitchInsertPlan([
+      { offsetSeconds: 150, durationSeconds: 20, audioFileOffsetSeconds: 120 },
+      { offsetSeconds: 60, durationSeconds: 30, audioFileOffsetSeconds: 60 },
+    ]);
+    expect(plan).toEqual([
+      { index: 1, insertAt: 60, durationSeconds: 30 },
+      { index: 0, insertAt: 150, durationSeconds: 20 },
+    ]);
+  });
+
+  it("inserts clip audio into the gap of a generated recording", async () => {
+    const ffmpeg = await resolveFfmpeg();
+    if (!ffmpeg) return;
+
+    const dir = await mkdtemp(path.join(tmpdir(), "alfred-stitch-src-"));
+    dirs.push(dir);
+    const base = path.join(dir, "base.wav");
+    const clip = path.join(dir, "clip.wav");
+    await execFileAsync(ffmpeg, [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=4",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      base,
+    ]);
+    await execFileAsync(ffmpeg, [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=880:duration=1",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      clip,
+    ]);
+    const stitched = await stitchVideoAudioClips({
+      noteBytes: await readFile(base),
+      noteFilename: "base.wav",
+      clips: [
+        {
+          bytes: await readFile(clip),
+          filename: "clip.wav",
+          offsetSeconds: 2,
+          durationSeconds: 1,
+          audioFileOffsetSeconds: 2,
+        },
+      ],
+    });
+    expect(stitched).toBeTruthy();
+    expect(stitched!.durationSeconds).toBeGreaterThan(4.7);
+    expect(stitched!.durationSeconds).toBeLessThan(5.4);
+    expect(stitched!.mimeType).toBe("audio/wav");
   }, 30_000);
 });

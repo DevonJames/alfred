@@ -27,6 +27,10 @@ export interface StoredVectorRow {
   revision: string;
   textHash: string;
   embedding: number[];
+  projectIds?: string[];
+  personal?: boolean;
+  /** Model family that produced this vector. Rows from another family are skipped at search time. */
+  embeddingProvider?: string;
 }
 
 export interface EmbeddingSpaceSnapshot {
@@ -36,6 +40,16 @@ export interface EmbeddingSpaceSnapshot {
   stale: boolean;
   missing: boolean;
   generatedAt: string;
+}
+
+function vectorVisible(
+  row: StoredVectorRow,
+  scope?: { projectId?: string; mode?: "global" | "none" },
+): boolean {
+  if (!scope?.projectId && scope?.mode !== "none") return true;
+  const projects = new Set(row.projectIds ?? []);
+  if (scope?.projectId) return Boolean(row.personal) || projects.has(scope.projectId) || projects.has("all");
+  return projects.has("all");
 }
 
 function cosine(a: number[], b: number[]): number {
@@ -150,10 +164,48 @@ export class FileVectorIndex implements VectorIndex {
     });
   }
 
-  async search(queryEmbedding: number[], limit: number): Promise<VectorHit[]> {
+  async upsertScoped(row: {
+    recordId: string;
+    revision: string;
+    text: string;
+    embedding: number[];
+    projectIds?: string[];
+    personal?: boolean;
+    embeddingProvider?: string;
+  }): Promise<void> {
+    await this.ensureLoaded();
+    this.rows.set(row.recordId, {
+      id: row.recordId,
+      revision: row.revision,
+      textHash: hashEmbedText(row.text),
+      embedding: row.embedding,
+      projectIds: row.projectIds,
+      personal: row.personal,
+      embeddingProvider: row.embeddingProvider,
+    });
+  }
+
+  hasCurrent(recordId: string, provider: string): boolean {
+    const row = this.rows.get(recordId);
+    if (!row?.embedding?.length) return false;
+    const rowProvider = row.embeddingProvider ?? this.manifest?.provider;
+    return rowProvider === provider;
+  }
+
+  async search(
+    queryEmbedding: number[],
+    limit: number,
+    opts?: {
+      provider?: string;
+      scope?: { projectId?: string; mode?: "global" | "none" };
+    },
+  ): Promise<VectorHit[]> {
     await this.ensureLoaded();
     const scored: VectorHit[] = [];
     for (const row of this.rows.values()) {
+      const rowProvider = row.embeddingProvider ?? this.manifest?.provider;
+      if (opts?.provider && rowProvider && rowProvider !== opts.provider) continue;
+      if (!vectorVisible(row, opts?.scope)) continue;
       scored.push({ recordId: row.id, score: cosine(queryEmbedding, row.embedding) });
     }
     scored.sort((a, b) => b.score - a.score);

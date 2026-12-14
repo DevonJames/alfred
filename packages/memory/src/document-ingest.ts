@@ -12,7 +12,11 @@ import {
   emptyExtraction,
   type DocsExtractor,
 } from "./docs-ingest/extract.js";
-import { pagesToMarkdown } from "./docs-ingest/text.js";
+import { ingestMimeFromFilename, pagesToMarkdown } from "./docs-ingest/text.js";
+import { partOfRefs, upsertNamedCollection } from "./docs-ingest/oip-write.js";
+import { embedPassage } from "./embeddings/embed.js";
+import { CHUNK_ANALYSIS_CONCURRENCY, mapPool } from "./pool.js";
+import { projectMembership } from "./projects.js";
 import type { KnowledgeIngestResult } from "./knowledge-ingest.js";
 import type { MemoryExtractionResult } from "./oip-local/extraction-contract.js";
 
@@ -29,6 +33,7 @@ function documentProvenance(opts: {
   contentHash: string;
   learnedAt: string;
   extractionMethod: string;
+  folderLabel?: string;
 }): Record<string, unknown> {
   return {
     sourceType: "document_upload",
@@ -37,6 +42,7 @@ function documentProvenance(opts: {
     relPath: opts.filename,
     contentHash: opts.contentHash,
     learnedAt: opts.learnedAt,
+    ...(opts.folderLabel ? { folderLabel: opts.folderLabel } : {}),
   };
 }
 
@@ -53,6 +59,10 @@ export async function ingestDocument(opts: {
   profileId?: string;
   providerId?: string;
   extractor?: DocsExtractor;
+  /** Becomes a Collection hub; file, sections, and extracts connect via isPartOf. */
+  label?: string;
+  /** Project ids, including "all", that may retrieve this document. */
+  projectIds?: string[];
 }): Promise<DocumentIngestResult> {
   const profileId = opts.profileId ?? process.env.ALFRED_PROFILE_ID ?? "profile.default";
   const providerId =
@@ -79,16 +89,37 @@ export async function ingestDocument(opts: {
 
   const root = defaultOipMemoryRoot(profileId);
   const provider = new OipLocalMemoryProvider(root);
+  const membership = projectMembership(opts.projectIds);
   const learnedAt = new Date().toISOString();
   const contentHash = hashBytes(opts.bytes);
   const extractor = opts.extractor ?? defaultDocsExtractor;
   const errors: string[] = [];
+  const folderLabel = opts.label?.trim() || undefined;
+  let collectionDid: string | undefined;
+  if (folderLabel) {
+    collectionDid = (
+      await upsertNamedCollection(provider, {
+        name: folderLabel,
+        learnedAt,
+        entityClass: "docs_folder",
+        provenance: documentProvenance({
+          filename: opts.filename,
+          contentHash,
+          learnedAt,
+          extractionMethod: "label_hub",
+          folderLabel,
+        }),
+        projectIds: opts.projectIds,
+      })
+    ).id;
+  }
 
+  const mimeType = ingestMimeFromFilename(opts.filename);
   const artifact = await provider.putArtifactBytes(opts.bytes, {
-    mimeType: "application/pdf",
+    mimeType,
     originalFilename: opts.filename,
     name: opts.filename,
-    reindex: false,
+    reindex: true,
   });
 
   const file = await provider.createRecord(
@@ -100,9 +131,9 @@ export async function ingestDocument(opts: {
       schema: {
         "@type": "DigitalDocument",
         name: opts.filename,
-        encodingFormat: "application/pdf",
+        encodingFormat: mimeType,
       },
-      alfred: { entityClass: "uploaded_document", visibility: "private" as const, confidence: 1 },
+      alfred: { ...membership,  entityClass: "uploaded_document", visibility: "private" as const, confidence: 1 },
       learnedAt,
       contentHash,
       originalFilename: opts.filename,
@@ -111,14 +142,25 @@ export async function ingestDocument(opts: {
         contentHash,
         learnedAt,
         extractionMethod: "document_upload",
+        folderLabel,
       }),
       drefs: {
         sourceArtifact: artifact.id,
+        ...(collectionDid ? { isPartOf: collectionDid } : {}),
       },
     },
     undefined,
-    { reindex: false },
+    { reindex: true },
   );
+
+  const extracted = await analyzeChunks({
+    chunks,
+    filename: opts.filename,
+    folderLabel: folderLabel ?? "Uploaded document",
+    extractor,
+    errors,
+    root,
+  });
 
   const sectionKeys: Record<string, string> = {};
   for (const chunk of chunks) {
@@ -130,39 +172,45 @@ export async function ingestDocument(opts: {
         text: chunk.text,
         schemaType: SCHEMA_ORG.CreativeWork,
         schema: { "@type": "CreativeWork", name: chunk.title, text: chunk.text },
-        alfred: { visibility: "private" as const, confidence: 1, assertionType: "explicit" as const },
+        alfred: { ...membership,  visibility: "private" as const, confidence: 1, assertionType: "explicit" as const },
         learnedAt,
         provenance: documentProvenance({
           filename: opts.filename,
           contentHash,
           learnedAt,
           extractionMethod: "document_page_chunk",
+          folderLabel,
         }),
         drefs: {
-          isPartOf: file.id,
+          isPartOf: partOfRefs(file.id, collectionDid) ?? file.id,
           sourceArtifact: artifact.id,
         },
       },
       undefined,
-      { reindex: false },
+      { reindex: true },
     );
     sectionKeys[chunk.key] = rec.id;
+    const embedded = extracted.find((item) => item.chunk.key === chunk.key)?.embedded;
+    if (embedded) {
+      await provider.fileVectors.upsertScoped({
+        recordId: rec.id,
+        revision: rec.revision,
+        text: chunk.text,
+        embedding: embedded.embedding,
+        projectIds: membership.projectIds,
+        personal: false,
+        embeddingProvider: embedded.provider,
+      });
+    }
   }
 
   const created = {
-    entities: 1,
+    entities: collectionDid ? 2 : 1,
     episodes: 0,
     assertions: 0,
     observations: chunks.length,
     notes: 0,
   };
-
-  const extracted = await extractChunks({
-    chunks,
-    filename: opts.filename,
-    extractor,
-    errors,
-  });
 
   const chunkByTitle = new Map(chunks.map((c) => [c.title, c]));
   for (const { chunk, result } of extracted) {
@@ -182,7 +230,7 @@ export async function ingestDocument(opts: {
           text: [summary, quote ? `Quote: ${quote}` : ""].filter(Boolean).join("\n"),
           schemaType: SCHEMA_ORG.Thing,
           schema: { "@type": entityClass, name, description: summary },
-          alfred: {
+          alfred: { ...membership, 
             entityClass,
             visibility: "private" as const,
             confidence: 0.7,
@@ -194,15 +242,16 @@ export async function ingestDocument(opts: {
             contentHash,
             learnedAt,
             extractionMethod: "document_llm_extract",
+            folderLabel,
           }),
           drefs: {
-            isPartOf: file.id,
+            isPartOf: partOfRefs(file.id, collectionDid) ?? file.id,
             derivedFrom: sectionDid,
             sourceArtifact: artifact.id,
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       created.entities += 1;
       const tempId = asString(ent.tempId);
@@ -227,30 +276,36 @@ export async function ingestDocument(opts: {
           object,
           schemaType: SCHEMA_ORG.Thing,
           schema: { "@type": "Statement", name: predicate },
-          alfred: { visibility: "private" as const, confidence: 0.65, assertionType: "inferred" as const },
+          alfred: { ...membership,  visibility: "private" as const, confidence: 0.65, assertionType: "inferred" as const },
           learnedAt,
           provenance: documentProvenance({
             filename: opts.filename,
             contentHash,
             learnedAt,
             extractionMethod: "document_llm_extract",
+            folderLabel,
           }),
           drefs: {
-            isPartOf: file.id,
+            isPartOf: partOfRefs(file.id, collectionDid) ?? file.id,
             derivedFrom: sectionDid,
             subject: subjectDid,
             sourceArtifact: artifact.id,
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       created.assertions += 1;
     }
   }
 
-  await provider.rebuildIndexes();
-
+  if (provider.fileVectors.listIds().length) {
+    const choice = extracted.find((item) => item.embedded)?.embedded;
+    await provider.fileVectors.writeStore({
+      provider: choice?.provider ?? "openai",
+      model: choice?.model ?? "text-embedding-3-small",
+    });
+  }
   return {
     mode: "document",
     providerId: OIP_LOCAL_MEMORY_PROVIDER_ID,
@@ -264,29 +319,39 @@ export async function ingestDocument(opts: {
     errors,
     pages: pageCount,
     sections: chunks.length,
+    label: folderLabel,
   };
 }
 
-async function extractChunks(opts: {
+async function analyzeChunks(opts: {
   chunks: DocsChunk[];
   filename: string;
+  folderLabel: string;
   extractor: DocsExtractor;
   errors: string[];
-}): Promise<Array<{ chunk: DocsChunk; result: MemoryExtractionResult }>> {
-  const extracted: Array<{ chunk: DocsChunk; result: MemoryExtractionResult }> = [];
-  for (const chunk of opts.chunks) {
-    try {
-      const result = await opts.extractor({
-        fileRelPath: opts.filename,
-        folderLabel: "Uploaded document",
-        sectionTitle: chunk.title,
-        sectionText: chunk.text,
-      });
-      extracted.push({ chunk, result });
-    } catch (err) {
-      opts.errors.push(err instanceof Error ? err.message : String(err));
-      extracted.push({ chunk, result: emptyExtraction() });
-    }
-  }
-  return extracted;
+  root: string;
+}): Promise<
+  Array<{
+    chunk: DocsChunk;
+    result: MemoryExtractionResult;
+    embedded: { embedding: number[]; provider: string; model: string } | null;
+  }>
+> {
+  return mapPool(opts.chunks, CHUNK_ANALYSIS_CONCURRENCY, async (chunk) => {
+    const [result, embedded] = await Promise.all([
+      opts
+        .extractor({
+          fileRelPath: opts.filename,
+          folderLabel: opts.folderLabel,
+          sectionTitle: chunk.title,
+          sectionText: chunk.text,
+        })
+        .catch((err: unknown) => {
+          opts.errors.push(err instanceof Error ? err.message : String(err));
+          return emptyExtraction();
+        }),
+      embedPassage(opts.root, chunk.text),
+    ]);
+    return { chunk, result, embedded };
+  });
 }

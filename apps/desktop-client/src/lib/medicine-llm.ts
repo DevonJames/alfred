@@ -9,6 +9,7 @@ import {
   type PhotoVisionBackend,
 } from "@alfred/memory";
 import { parseMedicineDrafts, type MedicineDraft, type MedicineItem } from "@alfred/briefing";
+import { completeChatIfLocal } from "@alfred/provider-local";
 
 const GROK_API_URL = "https://api.x.ai/v1/chat/completions";
 const OPENAI_API_URL = "https://api.openai.com/v1/chat/completions";
@@ -51,15 +52,6 @@ export async function draftMedicineItems(opts: {
   images: MedicinePhoto[];
   current: MedicineItem[];
 }): Promise<MedicineDraft[]> {
-  const grokKey = grokApiKey();
-  const openaiKey = openaiApiKey();
-  if (!grokKey && !openaiKey) {
-    throw new MedicineLlmError(
-      503,
-      "Bottle photos need GROK_API_KEY (or XAI_API_KEY) or OPENAI_API_KEY.",
-    );
-  }
-
   const prepared = [];
   for (const image of opts.images) {
     prepared.push(
@@ -80,6 +72,27 @@ export async function draftMedicineItems(opts: {
     },
   }));
   content.push({ type: "text", text: prompt });
+
+  try {
+    const local = await completeChatIfLocal({
+      messages: [{ role: "user", content }],
+      temperature: 0.1,
+      json: true,
+      timeoutMs: 120_000,
+    });
+    if (local !== undefined) return parseMedicineDrafts(local) ?? [];
+  } catch (err) {
+    throw asLlmError(err);
+  }
+
+  const grokKey = grokApiKey();
+  const openaiKey = openaiApiKey();
+  if (!grokKey && !openaiKey) {
+    throw new MedicineLlmError(
+      503,
+      "Bottle photos need GROK_API_KEY (or XAI_API_KEY) or OPENAI_API_KEY.",
+    );
+  }
 
   const grok = grokKey
     ? { url: GROK_API_URL, apiKey: grokKey, model: GROK_MODEL, backend: "grok" as const }

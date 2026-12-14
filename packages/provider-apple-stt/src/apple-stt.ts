@@ -17,6 +17,9 @@ import type {
 
 export const APPLE_ONDEVICE_STT_PROVIDER_ID = "stt.apple.ondevice";
 
+/** Speech permission denied. Spawning again just SIGABRTs. */
+let appleSpeechBlocked = false;
+
 export interface AppleOnDeviceSttOptions {
   /** Absolute path to compiled alfred-apple-stt binary. */
   binaryPath?: string;
@@ -82,6 +85,14 @@ export class AppleOnDeviceSTTProvider implements STTProvider {
   async openSession(options: StreamingSttSessionOptions = {}): Promise<StreamingSTTSession> {
     if (this.options.sessionFactory) {
       return this.options.sessionFactory(options);
+    }
+    if (appleSpeechBlocked) {
+      throw Object.assign(
+        new Error(
+          "Apple speech recognition was blocked before it could start. Voice will use the next speech provider.",
+        ),
+        { failureClass: "unavailable" as ProviderFailureClass },
+      );
     }
     if (process.platform !== "darwin") {
       throw Object.assign(new Error("Apple Speech STT requires macOS"), {
@@ -212,6 +223,7 @@ class AppleSpeechSession implements StreamingSTTSession {
       if (!this.closed) {
         const why = signal ? `signal=${signal}` : `code=${code ?? "?"}`;
         this.log.warn(`[apple-stt] helper exited ${why}`);
+        if (signal === "SIGABRT") appleSpeechBlocked = true;
         const err = new Error(
           signal
             ? "Apple speech recognition was blocked before it could start. Voice will use the next speech provider."

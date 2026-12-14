@@ -3,6 +3,7 @@
  *
  * GET /memory/graph-beta          — interactive 3D UI
  * GET /memory/graph-beta/app.js   — 3D graph app
+ * GET /memory/graph-beta/sphere-layout.js — nested sphere layout
  * GET /memory/graph-beta/vendor/* — vendored Three.js / 3d-force-graph / bloom
  *
  * Data APIs stay on classic /memory/graph/* (shared).
@@ -31,11 +32,19 @@ const VENDOR_FILES = new Set([
 
 memoryGraphBetaRouter.get("/", async (c) => {
   const html = await readFile(path.join(uiDir, "memory-graph-beta.html"), "utf8");
-  const stamped = html.replace(
-    "/memory/graph-beta/app.js",
-    `/memory/graph-beta/app.js?v=${Date.now()}`,
-  );
+  const version = Date.now();
+  const stamped = html
+    .replaceAll("/memory/graph-beta/sphere-layout.js", `/memory/graph-beta/sphere-layout.js?v=${version}`)
+    .replaceAll("/memory/graph-beta/app.js", `/memory/graph-beta/app.js?v=${version}`);
   return c.html(stamped);
+});
+
+memoryGraphBetaRouter.get("/sphere-layout.js", async (c) => {
+  const js = await readFile(path.join(uiDir, "memory-sphere-layout.js"), "utf8");
+  return c.body(js, 200, {
+    "Content-Type": "application/javascript; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
 });
 
 memoryGraphBetaRouter.get("/app.js", async (c) => {

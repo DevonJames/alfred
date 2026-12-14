@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
+import { File, Paths } from "expo-file-system";
 import { Image } from "expo-image";
 import { router, useLocalSearchParams } from "expo-router";
+import * as Sharing from "expo-sharing";
 import { ChevronLeft, Pause, Play } from "lucide-react-native";
 import { useEffect, useState, type ReactNode } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from "react-native";
 import Animated, { FadeIn } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
@@ -20,15 +22,48 @@ import {
   Notice,
 } from "@/components/ui";
 import {
+  createNoteBrief,
   desktopErrorMessage,
+  expandAudioNoteDetails,
   getAudioNote,
+  getNoteReport,
   retryAudioNoteDetails,
   retryAudioNoteTranscript,
+  updateAudioNoteDetails,
 } from "@/lib/desktop-api";
 import { prepareNotePlaybackSession } from "@/lib/audio";
 import { playableNoteAudio } from "@/lib/note-audio";
+import { playableNoteBrief } from "@/lib/note-brief";
 import { visibleNotePhoto } from "@/lib/note-photo";
-import type { AudioNotePhoto } from "@/lib/types";
+import { playableNoteVideo } from "@/lib/note-video";
+import type { AudioNotePhoto, AudioNoteVideo } from "@/lib/types";
+import { useVideoPlayer, VideoView } from "expo-video";
+import type { AudioNote } from "@/lib/types";
+
+function actionLines(items: AudioNote["nextSteps"]): string {
+  return (items || [])
+    .map((step) => [step.text, step.assignee, step.dueDate].filter(Boolean).join(" | "))
+    .join("\n");
+}
+
+function parseActionLines(text: string): AudioNote["nextSteps"] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [item, assignee, dueDate] = line.split("|").map((part) => part.trim());
+      return { text: item || "", assignee: assignee || undefined, dueDate: dueDate || undefined };
+    })
+    .filter((step) => step.text);
+}
+
+function parseLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
 
 export default function NoteDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -36,9 +71,25 @@ export default function NoteDetail() {
   const queryClient = useQueryClient();
   const player = useAudioPlayer(null);
   const playback = useAudioPlayerStatus(player);
+  const briefPlayer = useAudioPlayer(null);
+  const briefPlayback = useAudioPlayerStatus(briefPlayer);
   const [playBusy, setPlayBusy] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
   const [loadedUri, setLoadedUri] = useState<string | null>(null);
+  const [summaryView, setSummaryView] = useState<"brief" | "expanded">("brief");
+  const [editing, setEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftSummary, setDraftSummary] = useState("");
+  const [draftTakeaways, setDraftTakeaways] = useState("");
+  const [draftActions, setDraftActions] = useState("");
+  const [draftQuestions, setDraftQuestions] = useState("");
+  const [draftAttendees, setDraftAttendees] = useState("");
+  const [draftLocation, setDraftLocation] = useState("");
+
+  useEffect(() => {
+    setSummaryView("brief");
+    setEditing(false);
+  }, [id]);
 
   const note = useQuery({
     queryKey: ["notes", id],
@@ -49,6 +100,7 @@ export default function NoteDetail() {
       if (!data) return false;
       if (data.processingStatus === "processing") return 4000;
       if (data.photos?.some((photo) => photo.analysisStatus === "pending")) return 4000;
+      if ((data.expectedVideos ?? 0) > (data.videos?.length ?? 0)) return 4000;
       return false;
     },
   });
@@ -72,6 +124,75 @@ export default function NoteDetail() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["notes", id] });
       queryClient.invalidateQueries({ queryKey: ["notes", "list"] });
+    },
+  });
+
+  const expandDetails = useMutation({
+    mutationFn: () => expandAudioNoteDetails(id!),
+    onSuccess: (next) => {
+      queryClient.setQueryData(["notes", id], next);
+      queryClient.invalidateQueries({ queryKey: ["notes", "list"] });
+      setSummaryView("expanded");
+    },
+  });
+
+  const saveDetails = useMutation({
+    mutationFn: () => {
+      const current = note.data;
+      const expanded = Boolean(
+        (current?.expandedSummary || "").trim() || (current?.expandedTakeaways || []).length,
+      );
+      const showExpanded = expanded && summaryView === "expanded";
+      return updateAudioNoteDetails(id!, {
+        title: draftTitle,
+        nextSteps: parseActionLines(draftActions),
+        openQuestions: parseLines(draftQuestions),
+        attendees: draftAttendees
+          .split(",")
+          .map((name) => name.trim())
+          .filter(Boolean),
+        location: draftLocation.trim() || "",
+        ...(showExpanded
+          ? { expandedSummary: draftSummary, expandedTakeaways: parseLines(draftTakeaways) }
+          : { summary: draftSummary, takeaways: parseLines(draftTakeaways) }),
+      });
+    },
+    onSuccess: (next) => {
+      queryClient.setQueryData(["notes", id], next);
+      queryClient.invalidateQueries({ queryKey: ["notes", "list"] });
+      setEditing(false);
+    },
+  });
+
+  const briefMe = useMutation({
+    mutationFn: async () => {
+      if (playback.playing) player.pause();
+      const brief = await createNoteBrief(id!, summaryView);
+      const source = await playableNoteBrief(id!, brief.hash);
+      await prepareNotePlaybackSession();
+      briefPlayer.replace({ uri: source.uri });
+      briefPlayer.play();
+      return brief;
+    },
+  });
+
+  const downloadReport = useMutation({
+    mutationFn: async () => {
+      const markdown = await getNoteReport(id!, summaryView);
+      const filename = reportFilename(note.data?.title);
+      const file = new File(Paths.cache, filename);
+      if (file.exists) file.delete();
+      file.create();
+      file.write(new TextEncoder().encode(markdown));
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(file.uri, {
+          mimeType: "text/markdown",
+          UTI: "public.plain-text",
+          dialogTitle: filename,
+        });
+        return;
+      }
+      await Share.share({ title: filename, message: markdown });
     },
   });
 
@@ -102,6 +223,29 @@ export default function NoteDetail() {
   };
 
   const data = note.data;
+  const hasExpanded = Boolean(
+    (data?.expandedSummary || "").trim() || (data?.expandedTakeaways || []).length,
+  );
+  const canExpand = Boolean(
+    data?.transcript.trim() && (data.summary.trim() || data.takeaways.length),
+  );
+  const showExpanded = hasExpanded && summaryView === "expanded";
+  const summaryText = showExpanded ? data?.expandedSummary : data?.summary;
+  const takeaways = showExpanded ? data?.expandedTakeaways || [] : data?.takeaways || [];
+  const finished = data?.processingStatus === "completed";
+  const canBrief = Boolean(finished && ((data.summary || "").trim() || data.takeaways.length));
+
+  const startEditing = () => {
+    if (!data) return;
+    setDraftTitle(data.title);
+    setDraftSummary(summaryText || "");
+    setDraftTakeaways(takeaways.join("\n"));
+    setDraftActions(actionLines(data.nextSteps));
+    setDraftQuestions(data.openQuestions.join("\n"));
+    setDraftAttendees(data.attendees.map((item) => item.name).join(", "));
+    setDraftLocation(data.location || "");
+    setEditing(true);
+  };
 
   return (
     <Backdrop>
@@ -146,6 +290,12 @@ export default function NoteDetail() {
               </Pressable>
               {playError ? <Notice>{playError}</Notice> : null}
 
+              {data.videos?.length ? (
+                <Box title="Videos" wide>
+                  <NoteVideos noteId={data.id} videos={data.videos} />
+                </Box>
+              ) : null}
+
               {data.photos?.length ? (
                 <Box title="Stills" wide>
                   <NoteStills
@@ -173,39 +323,215 @@ export default function NoteDetail() {
               ) : null}
 
               <View style={styles.grid}>
-                <Box title="Summary" wide>
-                  <Text style={styles.copy}>{data.summary || "No summary yet."}</Text>
-                </Box>
-                <Box title="Key Takeaways">
-                  <Bullets items={data.takeaways} empty="None" />
-                </Box>
-                <Box title="Action Items">
-                  <Bullets
-                    items={data.nextSteps.map((step) => {
-                      const extra = [step.assignee && `→ ${step.assignee}`, step.dueDate]
-                        .filter(Boolean)
-                        .join("  ");
-                      return extra ? `${step.text}  ${extra}` : step.text;
-                    })}
-                    empty="None"
-                  />
-                </Box>
-                <Box title="Open Questions">
-                  <Bullets items={data.openQuestions} empty="None" />
-                </Box>
-                <Box title="Attendees">
-                  <Bullets items={data.attendees.map((a) => a.name)} empty="None" />
-                </Box>
+                {hasExpanded ? (
+                  <View style={styles.tabs}>
+                    <Pressable
+                      onPress={() => !editing && setSummaryView("brief")}
+                      style={[styles.tab, summaryView === "brief" ? styles.tabActive : null]}
+                    >
+                      <Text style={[styles.tabText, summaryView === "brief" ? styles.tabTextActive : null]}>
+                        Brief
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => !editing && setSummaryView("expanded")}
+                      style={[styles.tab, summaryView === "expanded" ? styles.tabActive : null]}
+                    >
+                      <Text style={[styles.tabText, summaryView === "expanded" ? styles.tabTextActive : null]}>
+                        Expanded
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+                {editing ? (
+                  <>
+                    <Box title="Title" wide>
+                      <TextInput
+                        value={draftTitle}
+                        onChangeText={setDraftTitle}
+                        style={styles.input}
+                        placeholderTextColor={MUTED}
+                      />
+                    </Box>
+                    <Box title="Summary" wide>
+                      <TextInput
+                        value={draftSummary}
+                        onChangeText={setDraftSummary}
+                        style={[styles.input, styles.inputTall]}
+                        multiline
+                        textAlignVertical="top"
+                        placeholderTextColor={MUTED}
+                      />
+                    </Box>
+                    <Box title="Key Takeaways" wide>
+                      <TextInput
+                        value={draftTakeaways}
+                        onChangeText={setDraftTakeaways}
+                        style={[styles.input, styles.inputTall]}
+                        multiline
+                        textAlignVertical="top"
+                        placeholder="One takeaway per line"
+                        placeholderTextColor={MUTED}
+                      />
+                    </Box>
+                    <Box title="Action Items" wide>
+                      <TextInput
+                        value={draftActions}
+                        onChangeText={setDraftActions}
+                        style={[styles.input, styles.inputTall]}
+                        multiline
+                        textAlignVertical="top"
+                        placeholder="task | name | YYYY-MM-DD"
+                        placeholderTextColor={MUTED}
+                      />
+                    </Box>
+                    <Box title="Open Questions" wide>
+                      <TextInput
+                        value={draftQuestions}
+                        onChangeText={setDraftQuestions}
+                        style={[styles.input, styles.inputTall]}
+                        multiline
+                        textAlignVertical="top"
+                        placeholder="One question per line"
+                        placeholderTextColor={MUTED}
+                      />
+                    </Box>
+                    <Box title="Place">
+                      <TextInput
+                        value={draftLocation}
+                        onChangeText={setDraftLocation}
+                        style={styles.input}
+                        placeholderTextColor={MUTED}
+                      />
+                    </Box>
+                    <Box title="Attendees" wide>
+                      <TextInput
+                        value={draftAttendees}
+                        onChangeText={setDraftAttendees}
+                        style={styles.input}
+                        placeholder="Comma-separated names"
+                        placeholderTextColor={MUTED}
+                      />
+                      <Text style={styles.faint}>Remove anyone the transcript guessed wrong.</Text>
+                    </Box>
+                  </>
+                ) : (
+                  <>
+                    <Box title="Summary" wide>
+                      <Text style={styles.copy}>{summaryText || "No summary yet."}</Text>
+                    </Box>
+                    <Box title="Key Takeaways">
+                      <Bullets items={takeaways} empty="None" />
+                    </Box>
+                    <Box title="Action Items">
+                      <Bullets
+                        items={data.nextSteps.map((step) => {
+                          const extra = [step.assignee && `→ ${step.assignee}`, step.dueDate]
+                            .filter(Boolean)
+                            .join("  ");
+                          return extra ? `${step.text}  ${extra}` : step.text;
+                        })}
+                        empty="None"
+                      />
+                    </Box>
+                    <Box title="Open Questions">
+                      <Bullets items={data.openQuestions} empty="None" />
+                    </Box>
+                    {data.location ? (
+                      <Box title="Place">
+                        <Text style={styles.copy}>{data.location}</Text>
+                      </Box>
+                    ) : null}
+                    <Box title="Attendees">
+                      <Bullets items={data.attendees.map((a) => a.name)} empty="None" />
+                    </Box>
+                  </>
+                )}
                 <Box title="Transcript" wide>
                   <Text style={styles.copy}>{data.transcript || "No transcript yet."}</Text>
                 </Box>
               </View>
 
+              {expandDetails.isError ? (
+                <Notice>
+                  {desktopErrorMessage(expandDetails.error, "Couldn't expand that note.")}
+                </Notice>
+              ) : null}
+              {saveDetails.isError ? (
+                <Notice>{desktopErrorMessage(saveDetails.error, "Couldn't save those details.")}</Notice>
+              ) : null}
+              {briefMe.isError ? (
+                <Notice>{desktopErrorMessage(briefMe.error, "Couldn't brief that note.")}</Notice>
+              ) : null}
+              {downloadReport.isError ? (
+                <Notice>
+                  {desktopErrorMessage(downloadReport.error, "Couldn't download that report.")}
+                </Notice>
+              ) : null}
+
               <View style={styles.actions}>
+                {finished && !editing ? (
+                  <Pressable
+                    onPress={() => briefMe.mutate()}
+                    disabled={!canBrief || briefMe.isPending}
+                    style={[styles.action, !canBrief || briefMe.isPending ? styles.actionDisabled : null]}
+                  >
+                    <Text style={styles.actionText}>
+                      {briefMe.isPending
+                        ? "Writing spoken briefing…"
+                        : briefPlayback.playing
+                          ? "Playing briefing"
+                          : "Brief Me"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {finished && !editing ? (
+                  <Pressable
+                    onPress={() => downloadReport.mutate()}
+                    disabled={downloadReport.isPending}
+                    style={[styles.action, downloadReport.isPending ? styles.actionDisabled : null]}
+                  >
+                    <Text style={styles.actionText}>
+                      {downloadReport.isPending ? "Preparing report…" : "Download report"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {finished && !editing ? (
+                  <Pressable onPress={startEditing} style={styles.action}>
+                    <Text style={styles.actionText}>Edit details</Text>
+                  </Pressable>
+                ) : null}
+                {editing ? (
+                  <Pressable
+                    onPress={() => saveDetails.mutate()}
+                    disabled={saveDetails.isPending}
+                    style={styles.action}
+                  >
+                    <Text style={styles.actionText}>{saveDetails.isPending ? "Saving…" : "Save details"}</Text>
+                  </Pressable>
+                ) : null}
+                {editing ? (
+                  <Pressable onPress={() => setEditing(false)} style={styles.action}>
+                    <Text style={styles.actionText}>Cancel</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  onPress={() => expandDetails.mutate()}
+                  disabled={!canExpand || expandDetails.isPending || editing}
+                  style={[styles.action, !canExpand || expandDetails.isPending || editing ? styles.actionDisabled : null]}
+                >
+                  <Text style={styles.actionText}>
+                    {expandDetails.isPending
+                      ? "Writing longer summary…"
+                      : hasExpanded
+                        ? "Regenerate expanded summary"
+                        : "Expand on summary and takeaways"}
+                  </Text>
+                </Pressable>
                 <Pressable
                   onPress={() => retryDetails.mutate()}
-                  disabled={retryDetails.isPending}
-                  style={styles.action}
+                  disabled={retryDetails.isPending || editing}
+                  style={[styles.action, editing ? styles.actionDisabled : null]}
                 >
                   <Text style={styles.actionText}>
                     {retryDetails.isPending ? "Working…" : "Retry details"}
@@ -213,8 +539,8 @@ export default function NoteDetail() {
                 </Pressable>
                 <Pressable
                   onPress={() => retryTranscript.mutate()}
-                  disabled={retryTranscript.isPending}
-                  style={styles.action}
+                  disabled={retryTranscript.isPending || editing}
+                  style={[styles.action, editing ? styles.actionDisabled : null]}
                 >
                   <Text style={styles.actionText}>
                     {retryTranscript.isPending ? "Working…" : "Retry transcript"}
@@ -244,6 +570,15 @@ function Box({
       {children}
     </Card>
   );
+}
+
+function reportFilename(title?: string | null): string {
+  const base = (title?.trim() || "meeting")
+    .replace(/[<>:"/\\|?*]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return `${base || "meeting"} report.md`;
 }
 
 function formatOffset(seconds: number): string {
@@ -304,6 +639,52 @@ function NoteStills({
   );
 }
 
+function NoteVideoPlayer({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri, (instance) => {
+    instance.loop = false;
+  });
+  return <VideoView player={player} style={styles.video} nativeControls contentFit="contain" />;
+}
+
+function NoteVideos({ noteId, videos }: { noteId: string; videos: AudioNoteVideo[] }) {
+  const [uris, setUris] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      for (const video of videos) {
+        try {
+          const next = await playableNoteVideo(noteId, video.id);
+          if (!cancelled) setUris((current) => ({ ...current, [video.id]: next.uri }));
+        } catch (err) {
+          if (!cancelled) {
+            setError(err instanceof Error ? err.message : "Couldn't download that video.");
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId, videos]);
+
+  return (
+    <View style={styles.stills}>
+      {videos.map((video) => (
+        <View key={video.id} style={styles.still}>
+          {uris[video.id] ? <NoteVideoPlayer uri={uris[video.id]!} /> : <Text style={styles.faint}>Loading video…</Text>}
+          <Text style={styles.stillMeta}>
+            {formatOffset(video.offsetSeconds)}
+            {video.durationSeconds ? ` · ${formatOffset(video.durationSeconds)}` : ""}
+          </Text>
+        </View>
+      ))}
+      {error ? <Text style={styles.faint}>{error}</Text> : null}
+    </View>
+  );
+}
+
 function Bullets({ items, empty }: { items: string[]; empty: string }) {
   if (!items.length) return <Text style={styles.faint}>{empty}</Text>;
   return (
@@ -337,6 +718,11 @@ const styles = StyleSheet.create({
   },
   playText: { color: BONE, fontSize: 14 },
   grid: { gap: 10 },
+  tabs: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  tab: { borderWidth: 1, borderColor: LINE, paddingHorizontal: 12, paddingVertical: 8 },
+  tabActive: { borderColor: BRASS },
+  tabText: { color: MUTED, fontSize: 13, letterSpacing: 0.4, textTransform: "uppercase" },
+  tabTextActive: { color: BRASS },
   wide: {},
   boxTitle: {
     color: BRASS,
@@ -346,13 +732,26 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   copy: { color: BONE, fontSize: 15, lineHeight: 22 },
+  input: {
+    color: BONE,
+    fontSize: 15,
+    lineHeight: 22,
+    borderWidth: 1,
+    borderColor: LINE,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    minHeight: 44,
+  },
+  inputTall: { minHeight: 110 },
   faint: { color: MUTED, fontSize: 14 },
   bullets: { gap: 6 },
-  actions: { flexDirection: "row", gap: 10, marginTop: 8 },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: 10, marginTop: 8 },
   action: { borderWidth: 1, borderColor: LINE, paddingHorizontal: 12, paddingVertical: 8 },
+  actionDisabled: { opacity: 0.45 },
   actionText: { color: BRASS, fontSize: 13, letterSpacing: 0.4, textTransform: "uppercase" },
   stills: { gap: 12 },
   still: { gap: 8 },
   stillImage: { width: "100%", height: 220, backgroundColor: "#111317" },
+  video: { width: "100%", height: 220, backgroundColor: "#111317" },
   stillMeta: { color: FAINT, fontSize: 12, letterSpacing: 0.4, textTransform: "uppercase" },
 });

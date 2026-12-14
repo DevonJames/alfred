@@ -106,4 +106,72 @@ describe("ingestKnowledgeDocument", () => {
     const hits = await provider.retrieve({ text: "Matty son Amy", limit: 8 });
     expect(hits.items.some((i) => /Matty/i.test(i.content))).toBe(true);
   });
+
+  it("connects JSON entities and assertions to a Collection hub when labeled", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-ki-label-"));
+    dirs.push(root);
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+
+    const doc: KnowledgeExport = {
+      version: 1,
+      exportedAt: "2026-08-09",
+      source: "test",
+      subjectName: "Devon",
+      userPatch: {
+        highPriorityPersistentContext: "Devon lives in SLO.",
+        howToWorkEffectivelyWithMe: "Be direct.",
+      },
+      entities: [
+        {
+          tempId: "person-devon",
+          schemaType: "https://schema.org/Person",
+          entityClass: "Person",
+          name: "Devon James",
+          aliases: ["Devon"],
+          summary: "Primary user",
+          confidence: "explicit",
+          relationships: [],
+        },
+      ],
+      episodes: [],
+      assertions: [
+        {
+          tempId: "a1",
+          subjectTempId: "person-devon",
+          predicate: "building",
+          objectText: "Alfred",
+          summary: "Devon is building Alfred",
+          confidence: "explicit",
+          topics: ["alfred"],
+        },
+      ],
+      memories: [],
+      potentiallyStale: [],
+      knowledgeGaps: [],
+    };
+
+    const result = await ingestKnowledgeDocument({
+      filename: "sample.json",
+      text: JSON.stringify(doc),
+      providerId: "memory.oip-local",
+      label: "Family notes",
+    });
+
+    expect(result.label).toBe("Family notes");
+    const provider = new OipLocalMemoryProvider(path.join(root, "oip"));
+    const hubs = provider.sqlite.findByName("Family notes", "Entity");
+    expect(hubs.length).toBeGreaterThan(0);
+    const hubId = hubs[0]!.id;
+    const person = await provider.resolveRef(
+      provider.sqlite.findByName("Devon James", "Entity")[0]!.id,
+    );
+    const assertion = await provider.resolveRef(
+      provider.sqlite.findByName("Devon is building Alfred", "Assertion")[0]!.id,
+    );
+    const partOf = (value: unknown) =>
+      value === hubId || (Array.isArray(value) && value.includes(hubId));
+    expect(partOf(person?.drefs.isPartOf)).toBe(true);
+    expect(partOf(assertion?.drefs.isPartOf)).toBe(true);
+  });
 });

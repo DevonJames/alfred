@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultBriefingDataDir } from "@alfred/memory";
 import type { BriefingConfig, LaunchesMode } from "./config.js";
+import { normalizeSwitchTime } from "./commute.js";
 import { loadBriefingConfig } from "./config.js";
 import { wantsLaunches } from "./intent.js";
 
@@ -27,9 +28,19 @@ export interface BriefingPrefs {
   includeMedicineMidday: boolean;
   /** Reserved for a future evening briefing. Always stored false. */
   includeMedicineEvening: boolean;
+  /** Include FitnessAlly training + meals when a current plan is on disk. */
+  includeFitness: boolean;
+  /** Include Helmsman bills/cards/debts/payoff when a current plan is on disk. */
+  includeFinance: boolean;
   newsSources: string[];
   /** EventKit calendar ids whose events on today's date are read into the briefing. */
   agendaCalendarIds: string[];
+  /** Include the TomTom drive time. Off until home and work are set. */
+  includeCommute: boolean;
+  homeAddress: string;
+  workAddress: string;
+  /** Local HH:MM when the brief switches from the drive to work to the drive home. */
+  commuteSwitchTime: string;
 }
 
 export const CRYPTO_OPTIONS: Array<{ id: string; label: string }> = [
@@ -62,8 +73,14 @@ export function defaultBriefingPrefs(): BriefingPrefs {
     includeMedicineMorning: false,
     includeMedicineMidday: false,
     includeMedicineEvening: false,
+    includeFitness: true,
+    includeFinance: true,
     newsSources: ["AP News", "BBC News", "TechCrunch"],
     agendaCalendarIds: [],
+    includeCommute: false,
+    homeAddress: "",
+    workAddress: "",
+    commuteSwitchTime: "15:00",
   };
 }
 
@@ -127,8 +144,17 @@ function normalizePrefs(raw: Partial<BriefingPrefs> | null | undefined): Briefin
     // Mid-day and evening briefings do not exist yet, so these stay off.
     includeMedicineMidday: false,
     includeMedicineEvening: false,
+    includeFitness:
+      raw.includeFitness !== undefined ? Boolean(raw.includeFitness) : d.includeFitness,
+    includeFinance:
+      raw.includeFinance !== undefined ? Boolean(raw.includeFinance) : d.includeFinance,
     newsSources: newsSources.length ? newsSources : d.newsSources,
     agendaCalendarIds,
+    includeCommute:
+      raw.includeCommute !== undefined ? Boolean(raw.includeCommute) : d.includeCommute,
+    homeAddress: typeof raw.homeAddress === "string" ? raw.homeAddress.trim() : d.homeAddress,
+    workAddress: typeof raw.workAddress === "string" ? raw.workAddress.trim() : d.workAddress,
+    commuteSwitchTime: normalizeSwitchTime(raw.commuteSwitchTime, d.commuteSwitchTime),
   };
 }
 
@@ -169,8 +195,14 @@ export async function resolveBriefingConfig(
     metalSymbol: prefs.metalSymbol,
     includeIngestedNotes: prefs.includeIngestedNotes,
     includeMedicineMorning: prefs.includeMedicineMorning,
+    includeFitness: prefs.includeFitness,
+    includeFinance: prefs.includeFinance,
     newsSources: prefs.newsSources,
     agendaCalendarIds: prefs.agendaCalendarIds,
+    includeCommute: prefs.includeCommute,
+    homeAddress: prefs.homeAddress,
+    workAddress: prefs.workAddress,
+    commuteSwitchTime: prefs.commuteSwitchTime,
     ...overrides,
   });
 }

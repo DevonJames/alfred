@@ -33,6 +33,23 @@ describe("parseNewsIntent", () => {
     expect(parseNewsIntent("Remind me to call Mom")).toBeNull();
   });
 
+  it("does not treat memory summaries as headline follow-ups", () => {
+    expect(
+      parseNewsIntent(
+        "can you give me a summary of the technique described in your memories about Non-Violent Communication",
+      ),
+    ).toBeNull();
+    expect(
+      parseNewsIntent(
+        "please give me a summary of the techniques described in that non-violent communication (you said you have an ingested artifact named Non-Violent-Communication.rtf.rtfd.zip)",
+      ),
+    ).toBeNull();
+    expect(
+      parseNewsIntent("It's called non-violent communication, try that (with the dash)"),
+    ).toBeNull();
+    expect(resolveNewsFollowUp("give me a summary of the technique", [])).toBeNull();
+  });
+
   it("resolves last against rundown length", () => {
     expect(resolveNewsArticleIndex({ kind: "article", index: -1 }, 4)).toEqual({ index: 4 });
   });

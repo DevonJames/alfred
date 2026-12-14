@@ -1,15 +1,17 @@
 import { readFile } from "node:fs/promises";
+import { oipForProfile } from "./oip-memory.js";
 import {
-  defaultOipMemoryRoot,
   dedupeMemoryGraph,
   FileVectorIndex,
   isPhotoFilename,
   OipLocalMemoryProvider,
   openaiApiKey,
   photoMimeFromFilename,
+  photosFromSchema,
   rebuildOpenAiEmbeddings,
   buildSemanticMap,
   setSelfPerson,
+  analyzeVisibleEdges,
   writeGraphViewReport,
   writeTalkFocus,
   type DedupeProgressHandler,
@@ -19,6 +21,10 @@ import {
   type GraphReportProgressHandler,
   type GraphReportView,
   type GraphReportWriteResult,
+  type VisibleEdgeAnalysisResult,
+  type VisibleEdgeProgressHandler,
+  type VisibleEdgeView,
+  type AudioNotePhoto,
   type MemoryRevision,
   type SemanticMapMethod,
   type SemanticMapResult,
@@ -34,6 +40,8 @@ export interface GraphNode {
   searchText: string;
   degree: number;
   updatedAt: string | null;
+  /** When the memory was first written to the graph (learned → created → updated). */
+  addedAt: string | null;
 }
 
 export interface GraphLink {
@@ -58,11 +66,17 @@ export interface MemoryGraphSnapshot {
 }
 
 function getProvider(profileId?: string): OipLocalMemoryProvider {
-  const id = profileId ?? process.env.ALFRED_PROFILE_ID ?? "profile.default";
-  return new OipLocalMemoryProvider(defaultOipMemoryRoot(id));
+  return oipForProfile(profileId);
 }
 
-export type MemoryFileKind = "image" | "pdf" | "text" | "audio";
+/** Keep ImageObject nodes findable even if the sqlite row was indexed before photo keywords existed. */
+function graphSearchText(searchText: string, schemaType: string | null | undefined): string {
+  if (!schemaType || !/ImageObject/i.test(schemaType)) return searchText;
+  if (/\b(photo|image|still)\b/i.test(searchText)) return searchText;
+  return `${searchText} photo image still ImageObject`.trim();
+}
+
+export type MemoryFileKind = "image" | "pdf" | "text" | "audio" | "video";
 
 export interface MemoryFilePreview {
   artifactId: string;
@@ -71,6 +85,8 @@ export interface MemoryFilePreview {
   url: string;
   kind: MemoryFileKind;
 }
+
+export type GraphNotePhoto = AudioNotePhoto & { url: string };
 
 /** @deprecated Use MemoryFilePreview */
 export type MemoryImagePreview = MemoryFilePreview;
@@ -112,6 +128,10 @@ function revisionMime(rev: MemoryRevision): string {
   if (ext === "ogg") return "audio/ogg";
   if (ext === "flac") return "audio/flac";
   if (ext === "caf") return "audio/x-caf";
+  if (ext === "mp4" || ext === "m4v") return "video/mp4";
+  if (ext === "mov") return "video/quicktime";
+  if (ext === "webm") return "video/webm";
+  if (ext === "avi") return "video/x-msvideo";
   return "";
 }
 
@@ -121,8 +141,14 @@ function fileKindFromMime(mime: string, filename: string): MemoryFileKind | null
   if (lower.startsWith("image/") || isPhotoFilename(filename)) return "image";
   if (lower === "application/pdf" || name.endsWith(".pdf")) return "pdf";
   if (
+    lower.startsWith("video/") ||
+    /\.(mp4|mov|m4v|webm|avi)$/.test(name)
+  ) {
+    return "video";
+  }
+  if (
     lower.startsWith("audio/") ||
-    /\.(m4a|mp3|wav|webm|aac|ogg|flac|caf)$/.test(name)
+    /\.(m4a|mp3|wav|aac|ogg|flac|caf)$/.test(name)
   ) {
     return "audio";
   }
@@ -143,6 +169,62 @@ function looksLikePreviewableFile(rev: MemoryRevision): boolean {
 
 function artifactPreviewUrl(artifactId: string): string {
   return `/memory/graph/artifact/${encodeURIComponent(artifactId)}`;
+}
+
+function drefIds(value: unknown): string[] {
+  if (typeof value === "string" && value.trim()) return [value.trim()];
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item || "").trim()).filter(Boolean);
+}
+
+function withPhotoUrl(photo: AudioNotePhoto): GraphNotePhoto {
+  return {
+    ...photo,
+    url: artifactPreviewUrl(photo.artifactId || photo.id),
+  };
+}
+
+async function notePhotosForRevision(
+  provider: OipLocalMemoryProvider,
+  revision: MemoryRevision | null,
+): Promise<GraphNotePhoto[]> {
+  if (!revision || revision.type !== "Episode") return [];
+  const fromSchema = photosFromSchema(revision.schema).map(withPhotoUrl);
+  if (fromSchema.length) return fromSchema;
+
+  const seen = new Set<string>();
+  const recovered: GraphNotePhoto[] = [];
+  const candidateIds = new Set<string>([
+    ...drefIds(revision.drefs?.hasPart),
+    ...provider.sqlite.edgesTo(revision.id)
+      .filter((edge) => edge.predicate === "isPartOf")
+      .map((edge) => edge.source_id),
+  ]);
+  for (const id of candidateIds) {
+    const row = provider.sqlite.getRecord(id);
+    if (!row || row.record_type !== "Entity") continue;
+    const rec = await provider.packages.readCurrent(row.logical_id);
+    if (!rec) continue;
+    const schemaType = String(rec.schemaType || rec.schema?.["@type"] || "");
+    const entityClass = String(rec.alfred?.entityClass || "");
+    if (!/ImageObject/i.test(schemaType) && entityClass !== "audio_note_photo") continue;
+    const artifactId = firstRef(rec.drefs?.sourceArtifact) || firstRef(rec.sourceArtifact);
+    if (!artifactId || seen.has(artifactId)) continue;
+    seen.add(artifactId);
+    recovered.push(
+      withPhotoUrl({
+        id: artifactId,
+        artifactId,
+        fileEntityId: rec.id,
+        filename: rec.originalFilename || rec.name || "note-still.jpg",
+        mimeType: rec.mimeType || "image/jpeg",
+        offsetSeconds: 0,
+        capturedAt: rec.learnedAt || rec.createdAt || new Date().toISOString(),
+        analysisStatus: "completed",
+      }),
+    );
+  }
+  return recovered;
 }
 
 async function previewFromArtifactRevision(
@@ -234,19 +316,16 @@ export async function loadMemoryGraph(opts?: {
   const hideConversationTurns = opts?.hideConversationTurns !== false;
   const hideProvenance = opts?.hideProvenanceEdges !== false;
   const provider = getProvider(opts?.profileId);
+  return provider.withExclusive(async () => {
   await provider.packages.ensureRoot();
   const sqlite = provider.sqlite;
   sqlite.open();
 
   const packageCount = (await provider.packages.listLogicalIds()).length;
   const indexedBefore = sqlite.countRecords();
-  // Rebuild when forced, empty, or clearly out of sync with filesystem packages.
+  // Rebuild only when asked or the index is empty. Never auto-rebuild a live store.
   let rebuilt = false;
-  if (
-    opts?.forceRebuild ||
-    (packageCount > 0 && indexedBefore === 0) ||
-    (packageCount > 0 && indexedBefore < Math.floor(packageCount * 0.5))
-  ) {
+  if (opts?.forceRebuild || (packageCount > 0 && indexedBefore === 0)) {
     await provider.rebuildIndexes();
     rebuilt = true;
   }
@@ -281,9 +360,10 @@ export async function loadMemoryGraph(opts?: {
       label: label || r.record_type,
       type: r.record_type,
       schemaType: r.schema_type,
-      searchText: r.search_text ?? "",
+      searchText: graphSearchText(r.search_text ?? "", r.schema_type),
       degree: 0,
       updatedAt: r.updated_at,
+      addedAt: r.learned_at || r.created_at || null,
     });
   }
 
@@ -319,6 +399,7 @@ export async function loadMemoryGraph(opts?: {
     nodes,
     links,
   };
+  });
 }
 
 export async function loadMemoryRecordDetail(
@@ -330,43 +411,47 @@ export async function loadMemoryRecordDetail(
   neighbors: Array<{ predicate: string; direction: "out" | "in"; id: string; label: string; type: string }>;
   file: MemoryFilePreview | null;
   image: MemoryFilePreview | null;
+  notePhotos: GraphNotePhoto[];
 } | null> {
   const provider = getProvider(profileId);
-  provider.sqlite.open();
-  const index = provider.sqlite.getRecord(id);
-  if (!index) return null;
+  return provider.withExclusive(async () => {
+    provider.sqlite.open();
+    const index = provider.sqlite.getRecord(id);
+    if (!index) return null;
 
-  const logicalId = index.logical_id;
-  const revision = await provider.packages.readCurrent(logicalId);
-  const file = await resolveMemoryFilePreview(id, profileId);
-  const image = file?.kind === "image" ? file : null;
+    const logicalId = index.logical_id;
+    const revision = await provider.packages.readCurrent(logicalId);
+    const file = await resolveMemoryFilePreview(id, profileId);
+    const image = file?.kind === "image" ? file : null;
 
-  const out = provider.sqlite.edgesFrom(index.id);
-  const inbound = provider.sqlite.edgesTo(index.id);
-  const neighbors = [];
+    const out = provider.sqlite.edgesFrom(index.id);
+    const inbound = provider.sqlite.edgesTo(index.id);
+    const neighbors = [];
 
-  for (const e of out) {
-    const t = provider.sqlite.getRecord(e.target_id);
-    neighbors.push({
-      predicate: e.predicate,
-      direction: "out" as const,
-      id: e.target_id,
-      label: t?.name ?? e.target_id,
-      type: t?.record_type ?? "?",
-    });
-  }
-  for (const e of inbound) {
-    const s = provider.sqlite.getRecord(e.source_id);
-    neighbors.push({
-      predicate: e.predicate,
-      direction: "in" as const,
-      id: e.source_id,
-      label: s?.name ?? e.source_id,
-      type: s?.record_type ?? "?",
-    });
-  }
+    for (const e of out) {
+      const t = provider.sqlite.getRecord(e.target_id);
+      neighbors.push({
+        predicate: e.predicate,
+        direction: "out" as const,
+        id: e.target_id,
+        label: t?.name ?? e.target_id,
+        type: t?.record_type ?? "?",
+      });
+    }
+    for (const e of inbound) {
+      const s = provider.sqlite.getRecord(e.source_id);
+      neighbors.push({
+        predicate: e.predicate,
+        direction: "in" as const,
+        id: e.source_id,
+        label: s?.name ?? e.source_id,
+        type: s?.record_type ?? "?",
+      });
+    }
 
-  return { index, revision, neighbors, file, image };
+    const notePhotos = await notePhotosForRevision(provider, revision);
+    return { index, revision, neighbors, file, image, notePhotos };
+  });
 }
 
 export async function updateMemoryRecord(
@@ -534,6 +619,75 @@ export async function setTalkFocusFromNode(
   };
   await writeTalkFocus(focus);
   return focus;
+}
+
+export async function analyzeVisibleMemoryEdges(opts: {
+  nodeIds: string[];
+  view?: VisibleEdgeView;
+  profileId?: string;
+  onProgress?: VisibleEdgeProgressHandler;
+}): Promise<VisibleEdgeAnalysisResult> {
+  const provider = getProvider(opts.profileId);
+  return analyzeVisibleEdges({
+    provider,
+    nodeIds: opts.nodeIds,
+    view: opts.view,
+    onProgress: opts.onProgress,
+  });
+}
+
+export interface AnalyzeEdgesJobSnapshot {
+  id: string;
+  status: "running" | "done" | "error";
+  progress: { label: string; percent: number; current: number; total: number };
+  result?: VisibleEdgeAnalysisResult;
+  error?: string;
+}
+
+const analyzeJobs = new Map<string, AnalyzeEdgesJobSnapshot>();
+
+/** Start analysis off the HTTP request so a proxy or browser timeout cannot abort it. */
+export function startAnalyzeEdgesJob(opts: {
+  nodeIds: string[];
+  view?: VisibleEdgeView;
+  profileId?: string;
+}): AnalyzeEdgesJobSnapshot {
+  const id = crypto.randomUUID();
+  const job: AnalyzeEdgesJobSnapshot = {
+    id,
+    status: "running",
+    progress: { label: "Starting…", percent: 2, current: 0, total: 0 },
+  };
+  analyzeJobs.set(id, job);
+  console.log(`[analyze-edges] start ${id} nodes=${opts.nodeIds.length}`);
+  void analyzeVisibleMemoryEdges({
+    nodeIds: opts.nodeIds,
+    view: opts.view,
+    profileId: opts.profileId,
+    onProgress: (progress) => {
+      job.progress = progress;
+    },
+  })
+    .then((result) => {
+      job.status = "done";
+      job.result = result;
+      job.progress = { label: "Done", percent: 100, current: 1, total: 1 };
+      console.log(
+        `[analyze-edges] done ${id} links=${result.linksCreated} events=${result.eventsCreated}`,
+      );
+    })
+    .catch((err: unknown) => {
+      job.status = "error";
+      job.error = err instanceof Error ? err.message : String(err);
+      console.error(`[analyze-edges] failed ${id}:`, err);
+    });
+  const timer = setTimeout(() => analyzeJobs.delete(id), 30 * 60 * 1000);
+  timer.unref?.();
+  return job;
+}
+
+export function getAnalyzeEdgesJob(id: string): AnalyzeEdgesJobSnapshot | null {
+  return analyzeJobs.get(id) ?? null;
 }
 
 export async function generateGraphViewReport(opts: {

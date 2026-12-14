@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function resolveRepoRoot(start = process.cwd()): string {
   let dir = path.resolve(start);
@@ -21,14 +22,27 @@ export function resolveRepoRoot(start = process.cwd()): string {
   return path.resolve(start);
 }
 
+function dataRoot(): string {
+  const fromEnv = process.env.ALFRED_DATA_ROOT?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  return path.join(resolveRepoRoot(), "data");
+}
+
 export function remindersPolicyPath(profileId?: string): string {
   const override = process.env.ALFRED_REMINDERS_POLICY_PATH?.trim();
   if (override) return path.resolve(override);
   const id = profileId ?? process.env.ALFRED_PROFILE_ID ?? "profile.default";
-  return path.join(resolveRepoRoot(), "data", "gateway", id, "reminders-access.json");
+  return path.join(dataRoot(), "gateway", id, "reminders-access.json");
 }
 
 export function remindersHelperRoot(): string {
+  const override = process.env.ALFRED_REMINDERS_HELPER?.trim();
+  if (override) return path.resolve(override);
+  const beside = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../native/RemindersHelper.app",
+  );
+  if (existsSync(beside)) return beside;
   return path.join(
     resolveRepoRoot(),
     "packages",

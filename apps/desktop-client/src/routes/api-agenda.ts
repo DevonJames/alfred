@@ -5,6 +5,8 @@
 import { agendaWindow } from "@alfred/calendar-gateway";
 import { Hono } from "hono";
 import {
+  agendaBlocksTemporarilyDisabled,
+  applyAgendaBlocksUpdate,
   blockRunsOn,
   cleanAgendaBlock,
   loadAgendaBlocks,
@@ -163,36 +165,52 @@ apiAgendaRouter.get("/blocks", async (c) => {
           month: "2-digit",
           day: "2-digit",
         }).format(new Date());
+  const temporarilyDisabled = agendaBlocksTemporarilyDisabled(file);
   const blocks = file.blocks.map((block) => ({
     ...block,
-    activeOnDate: blockRunsOn(block, focus),
+    activeOnDate: !temporarilyDisabled && blockRunsOn(block, focus),
   }));
-  return c.json({ date: focus, blocks });
+  return c.json({ date: focus, blocks, temporarilyDisabled });
 });
 
-/** PUT /api/agenda/blocks — replace the saved time-block list. */
+/** PUT /api/agenda/blocks — replace blocks and/or set temporarilyDisabled. */
 apiAgendaRouter.put("/blocks", async (c) => {
-  let body: { blocks?: unknown };
+  let body: { blocks?: unknown; temporarilyDisabled?: unknown };
   try {
-    body = (await c.req.json()) as { blocks?: unknown };
+    body = (await c.req.json()) as { blocks?: unknown; temporarilyDisabled?: unknown };
   } catch {
     return c.json({ error: "Invalid JSON" }, 400);
   }
-  if (!Array.isArray(body.blocks)) return c.json({ error: "Expected blocks" }, 400);
-  const blocks: AgendaTimeBlock[] = [];
-  for (const raw of body.blocks) {
-    const block = cleanAgendaBlock(raw);
-    if (!block) return c.json({ error: "Each block needs a name, a time range, and a calendar." }, 400);
-    blocks.push(block);
+  const hasBlocks = Array.isArray(body.blocks);
+  const hasFlag = typeof body.temporarilyDisabled === "boolean";
+  if (!hasBlocks && !hasFlag) {
+    return c.json({ error: "Expected blocks and/or temporarilyDisabled." }, 400);
   }
-  const known = new Set((await loadStandardPlan(profileId())).categories.map((category) => category.id));
-  const hosted = blocks.map((block) => ({
-    ...block,
-    categoryIds: block.categoryIds.filter((id) => known.has(id)),
-  }));
+  let hosted: AgendaTimeBlock[] | undefined;
+  if (hasBlocks) {
+    const blocks: AgendaTimeBlock[] = [];
+    for (const raw of body.blocks as unknown[]) {
+      const block = cleanAgendaBlock(raw);
+      if (!block) return c.json({ error: "Each block needs a name, a time range, and a calendar." }, 400);
+      blocks.push(block);
+    }
+    const known = new Set((await loadStandardPlan(profileId())).categories.map((category) => category.id));
+    hosted = blocks.map((block) => ({
+      ...block,
+      categoryIds: block.categoryIds.filter((id) => known.has(id)),
+    }));
+  }
   const existing = await loadAgendaBlocks(profileId());
-  await saveAgendaBlocks({ blocks: hosted, placed: existing.placed }, profileId());
-  return c.json({ ok: true, blocks: hosted });
+  const next = applyAgendaBlocksUpdate(existing, {
+    blocks: hosted,
+    temporarilyDisabled: hasFlag ? (body.temporarilyDisabled as boolean) : undefined,
+  });
+  await saveAgendaBlocks(next, profileId());
+  return c.json({
+    ok: true,
+    blocks: next.blocks,
+    temporarilyDisabled: agendaBlocksTemporarilyDisabled(next),
+  });
 });
 
 /** GET /api/agenda/open-reminders — Apple Reminders open items for Place into block. */

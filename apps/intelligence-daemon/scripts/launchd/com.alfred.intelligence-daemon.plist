@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.alfred.intelligence-daemon</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>WorkingDirectory</key>
+  <string>/Users/YOU/Documents/development/alfred</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>INTELLIGENCE_DAEMON_PORT</key>
+    <string>9097</string>
+    <key>INTELLIGENCE_DAEMON_TOKEN</key>
+    <string>replace-me</string>
+    <key>ALFRED_WORKSTATION_TOKEN</key>
+    <string>replace-me</string>
+    <key>ALFRED_SERVER_ID</key>
+    <string>replace-me</string>
+    <key>ALFRED_CLAIM_SECRET</key>
+    <string>replace-me</string>
+    <key>INTELLIGENCE_MODELS_ROOT</key>
+    <string>/Users/YOU/alfred-models</string>
+    <key>LLAMA_SERVER_PATH</key>
+    <string>/Users/YOU/llama.cpp/build/bin/llama-server</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/pnpm</string>
+    <string>intelligence-daemon</string>
+  </array>
+</dict>
+</plist>

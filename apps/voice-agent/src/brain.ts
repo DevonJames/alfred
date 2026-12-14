@@ -28,14 +28,21 @@ import {
   lookupNaturalEvents,
   lookupSpaceWeather,
   lookupWeatherAlerts,
+  formatFinanceFocusPrompt,
+  formatFinancePlanPrompt,
   formatFitnessFocusPrompt,
   isMedicineLogMode,
   isMedicinePeriod,
   loadBriefingConfig,
+  readFinanceDayPlan,
   readFitnessDayPlan,
   storeMedicineLog,
+  readNewestFinanceFocus,
   readNewestFitnessFocus,
+  speakFitnessMedicine,
+  speakFitnessMeal,
   speakFitnessPlan,
+  speakFitnessWorkout,
   summarizeNewsArticle,
   type BriefingController,
   type GreetingLlm,
@@ -177,6 +184,13 @@ export interface AlfredBrain {
   lights: ElgatoLightsController;
   fitness: {
     planSpeech(): Promise<string>;
+    workoutSpeech(): Promise<string>;
+    mealSpeech(meal: "breakfast" | "lunch" | "dinner" | "snack"): Promise<string>;
+    medicineSpeech(): Promise<string>;
+    focusSpeech(): Promise<string>;
+  };
+  finance: {
+    planSpeech(): Promise<string>;
     focusSpeech(): Promise<string>;
   };
   medicine: {
@@ -194,7 +208,9 @@ export async function createAlfredBrain(opts?: {
   const persistence = createInMemoryPersistence();
 
   const profileId = process.env.ALFRED_PROFILE_ID ?? "profile.default";
-  const memoryProviderId = process.env.ALFRED_MEMORY_PROVIDER_ID ?? LOCAL_MEMORY_PROVIDER_ID;
+  const requestedMemory = process.env.ALFRED_MEMORY_PROVIDER_ID ?? LOCAL_MEMORY_PROVIDER_ID;
+  const memoryProviderId =
+    requestedMemory === LOCAL_MEMORY_PROVIDER_ID ? OIP_LOCAL_MEMORY_PROVIDER_ID : requestedMemory;
   const memoryPath = defaultMemoryPath(profileId);
   const oipMemoryRoot = defaultOipMemoryRoot(profileId);
   const localMemory = new LocalFileMemoryProvider(memoryPath, LOCAL_MEMORY_PROVIDER_ID);
@@ -227,7 +243,7 @@ export async function createAlfredBrain(opts?: {
       { category: "calendar", orderedHarnessIds: ["harness.openclaw-local"] },
     ],
     systemInstructions:
-      "You are ALFRED. Follow SOUL.md, IDENTITY.md, and USER.md below. Prefer delegate_task for external actions. For calendars on this Mac, use delegate_task with category calendar and the user's own wording, including the clock time and calendar name. If they answer a calendar question, call delegate_task again instead of repeating it. When they ask what is next on their agenda or schedule, always call delegate_task with category calendar — do not guess the first item of the day. When they ask what they are eating or training today, call get_fitness_plan. When they ask about ingredients, spices, amounts, steps, or the recipe or workout they have open, call get_fitness_focus before asking which one. Do not invent meals, workouts, ingredients, or exercise steps. When they say they took their medicine or supplements, or ask what is still untaken, call log_medicine. Do not invent products. Keep spoken answers concise.",
+      "You are ALFRED. Follow SOUL.md, IDENTITY.md, and USER.md below. Prefer delegate_task for external actions. For calendars on this Mac, use delegate_task with category calendar and the user's own wording, including the clock time and calendar name. If they answer a calendar question, call delegate_task again instead of repeating it. When they ask what is next on their agenda or schedule, always call delegate_task with category calendar — do not guess the first item of the day. When they ask what workout they are doing, call get_fitness_workout. When they ask what is for breakfast, lunch, dinner, or a snack, call get_fitness_meal. When they ask what pills they need to take, what supplements they need to take, or what is still untaken, call get_fitness_medicine. When they ask about the whole FitnessAlly day, call get_fitness_plan. When they ask about ingredients, spices, amounts, steps, or the recipe or workout they have open, call get_fitness_focus before asking which one. Do not invent meals, workouts, ingredients, or exercise steps. When they ask what bills are due, how to pay cards down, or about a charge on screen, call get_finance_plan or get_finance_focus. Look up a charge with delegate_task category browser using the merchant, amount, and date from the card. Do not invent balances or merchants. When they say they took their medicine or supplements, call log_medicine. Questions about what they still need to take are get_fitness_medicine. Do not invent products. Keep spoken answers concise.",
   };
 
   const memory = new MemoryController(config.profile.id, persistence.memorySettings);
@@ -347,17 +363,45 @@ export async function createAlfredBrain(opts?: {
   void lights.refresh().catch((err) => {
     console.warn("[brain] Elgato light discovery failed:", err);
   });
+  const todaysFitness = async () => {
+    const timezone =
+      process.env.BRIEFING_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return { plan: await readFitnessDayPlan(), now: new Date(), timezone };
+  };
   const fitness = {
     async planSpeech() {
-      const timezone =
-        process.env.BRIEFING_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
-      const now = new Date();
-      return speakFitnessPlan(await readFitnessDayPlan(), now, timezone);
+      const { plan, now, timezone } = await todaysFitness();
+      return speakFitnessPlan(plan, now, timezone);
+    },
+    async workoutSpeech() {
+      const { plan, now, timezone } = await todaysFitness();
+      return speakFitnessWorkout(plan, now, timezone);
+    },
+    async mealSpeech(meal: "breakfast" | "lunch" | "dinner" | "snack") {
+      const { plan, now, timezone } = await todaysFitness();
+      return speakFitnessMeal(plan, meal, now, timezone);
+    },
+    async medicineSpeech() {
+      const { plan, now, timezone } = await todaysFitness();
+      return speakFitnessMedicine(plan, now, timezone);
     },
     async focusSpeech() {
       const focus = await readNewestFitnessFocus();
       if (!focus) return "No FitnessAlly recipe or workout is on screen.";
       return formatFitnessFocusPrompt(focus.card);
+    },
+  };
+  const finance = {
+    async planSpeech() {
+      const timezone =
+        process.env.BRIEFING_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const now = new Date();
+      return formatFinancePlanPrompt(await readFinanceDayPlan(), now, timezone);
+    },
+    async focusSpeech() {
+      const focus = await readNewestFinanceFocus();
+      if (!focus) return "No Helmsman charge is on screen.";
+      return formatFinanceFocusPrompt(focus.card);
     },
   };
   const medicine = {
@@ -413,6 +457,7 @@ export async function createAlfredBrain(opts?: {
     situational,
     lights,
     fitness,
+    finance,
     medicine,
     archive,
     async listDueReminders() {

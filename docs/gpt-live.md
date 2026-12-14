@@ -62,6 +62,12 @@ That unique-room design matters because LiveKit **only applies token agent dispa
 | `ALFRED_GPT_LIVE_VOICE_NAME` | `Alfred` | Name stored on the saved voice |
 | `ALFRED_GPT_LIVE_VOICE_CACHE` | `data/gpt-live/voice.json` | Reuses one voice id so sessions do not create a new voice each time |
 | `ALFRED_GPT_LIVE_BACKEND_MODEL` | `gpt-5.6-luna` | Responses backend |
+| `TYPESAFE_API_KEY` | — | Jev. Decides when a turn is a deep-research request |
+| `ALFRED_JEV_MODEL` | `jev-latest` | System One model id |
+| `ALFRED_RESEARCH_MODEL` | `gpt-5.6-terra` | Reasoning model that searches the web |
+| `ALFRED_RESEARCH_EFFORT` | `high` | Reasoning effort for that research call |
+
+When Jev marks a turn as research, Alfred acknowledges and keeps talking. The research runs in the background. When it finishes, Alfred adds one line to the end of the reply already in progress: that the results are ready, and asking whether to share them. A later yes shares the findings. Without `TYPESAFE_API_KEY`, research is not started.
 
 Prompt-to-voice is free to create and billed as a normal GPT-Live session when spoken. The description is also appended to the session instructions, which OpenAI recommends for voice performance. Changing the prompt creates a new saved voice (100 per organization).
 
@@ -69,6 +75,7 @@ Memory / persona / briefing env vars are shared with cascade.
 
 ## Refs
 
+- https://docs.typesafe.ai/primitives/choice
 - https://developers.openai.com/api/docs/guides/custom-voices
 - https://docs.livekit.io/agents/models/realtime/plugins/gpt-live/
 - https://docs.livekit.io/agents/server/agent-dispatch/

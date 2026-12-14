@@ -42,7 +42,7 @@ conversationsRouter.get("/:id", async (c) => {
  * Ensures an active conversation (idle-merge unless forceNew).
  */
 conversationsRouter.post("/active", async (c) => {
-  let body: { forceNew?: boolean; stack?: string } = {};
+  let body: { forceNew?: boolean; stack?: string; projectId?: string | null } = {};
   try {
     body = (await c.req.json()) as typeof body;
   } catch {
@@ -51,6 +51,7 @@ conversationsRouter.post("/active", async (c) => {
   const conversation = await store().ensureActive({
     forceNew: body.forceNew === true,
     stack: parseStack(body.stack),
+    ...(body.projectId !== undefined ? { projectId: body.projectId || null } : {}),
   });
   return c.json({ conversation });
 });
@@ -75,8 +76,29 @@ conversationsRouter.put("/active", async (c) => {
 
 /** POST /api/conversations/new — arm New chat (next ensure/append starts fresh). */
 conversationsRouter.post("/new", async (c) => {
-  await store().prepareNew();
+  let body: { projectId?: string | null } = {};
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    /* empty ok */
+  }
+  await store().prepareNew(body.projectId ?? null);
   return c.json({ ok: true });
+});
+
+/** PUT /api/conversations/:id/project — file a chat under a project, or clear it. */
+conversationsRouter.put("/:id/project", async (c) => {
+  const id = c.req.param("id");
+  let body: { projectId?: string | null } = {};
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    return c.json({ error: "Invalid JSON" }, 400);
+  }
+  const projectId = typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+  const conversation = await store().assignProject(id, projectId);
+  if (!conversation) return c.json({ error: "Not found" }, 404);
+  return c.json({ conversation });
 });
 
 /**

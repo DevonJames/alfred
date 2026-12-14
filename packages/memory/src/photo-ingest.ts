@@ -18,6 +18,9 @@ import {
   type DocsExtractor,
 } from "./docs-ingest/extract.js";
 import type { KnowledgeIngestResult } from "./knowledge-ingest.js";
+import { embedPassage } from "./embeddings/embed.js";
+import { CHUNK_ANALYSIS_CONCURRENCY, mapPool } from "./pool.js";
+import { ambientProjectMembership, runWithProjectIds } from "./projects.js";
 import type { MemoryExtractionResult } from "./oip-local/extraction-contract.js";
 import type { MemoryRevision } from "./oip-local/schemas.js";
 import {
@@ -77,7 +80,7 @@ export async function upsertPhotoAlbumEntity(
     const current = await provider.packages.readCurrent(hit.logical_id);
     if (current) return current;
   }
-  return provider.createRecord("Entity", body, undefined, { reindex: false });
+  return provider.createRecord("Entity", body, undefined, { reindex: true });
 }
 
 function photoProvenance(opts: {
@@ -105,6 +108,7 @@ function photoProvenance(opts: {
 export async function ingestPhoto(opts: {
   filename: string;
   bytes: Buffer;
+  projectIds?: string[];
   mimeType?: string;
   analysis?: PhotoAnalysis;
   analyze?: (input: { filename: string; bytes: Buffer; mimeType: string }) => Promise<PhotoAnalysis>;
@@ -115,6 +119,10 @@ export async function ingestPhoto(opts: {
   albumDid?: string;
   reindex?: boolean;
 }): Promise<PhotoIngestResult> {
+  if (opts.projectIds?.length && !ambientProjectMembership()) {
+    const { projectIds, ...rest } = opts;
+    return runWithProjectIds(projectIds, () => ingestPhoto(rest));
+  }
   const profileId = opts.profileId ?? process.env.ALFRED_PROFILE_ID ?? "profile.default";
   const providerId =
     opts.providerId ?? process.env.ALFRED_MEMORY_PROVIDER_ID ?? OIP_LOCAL_MEMORY_PROVIDER_ID;
@@ -176,7 +184,7 @@ export async function ingestPhoto(opts: {
     mimeType,
     originalFilename: opts.filename,
     name: opts.filename,
-    reindex: false,
+    reindex: true,
   });
 
   const file = await provider.createRecord(
@@ -205,8 +213,17 @@ export async function ingestPhoto(opts: {
       },
     },
     undefined,
-    { reindex: false },
+    { reindex: true },
   );
+
+  const extracted = await analyzePhotoChunks({
+    chunks,
+    filename: opts.filename,
+    extractor,
+    errors,
+    folderLabel: label ?? "Uploaded photo",
+    root,
+  });
 
   const sectionKeys: Record<string, string> = {};
   for (const chunk of chunks) {
@@ -230,9 +247,21 @@ export async function ingestPhoto(opts: {
         },
       },
       undefined,
-      { reindex: false },
+      { reindex: true },
     );
     sectionKeys[chunk.key] = rec.id;
+    const embedded = extracted.find((item) => item.chunk.key === chunk.key)?.embedded;
+    if (embedded) {
+      await provider.fileVectors.upsertScoped({
+        recordId: rec.id,
+        revision: rec.revision,
+        text: chunk.text,
+        embedding: embedded.embedding,
+        projectIds: opts.projectIds,
+        personal: false,
+        embeddingProvider: embedded.provider,
+      });
+    }
   }
 
   const created = {
@@ -242,14 +271,6 @@ export async function ingestPhoto(opts: {
     observations: chunks.length,
     notes: 0,
   };
-
-  const extracted = await extractChunks({
-    chunks,
-    filename: opts.filename,
-    extractor,
-    errors,
-    folderLabel: label ?? "Uploaded photo",
-  });
 
   const chunkByTitle = new Map(chunks.map((c) => [c.title, c]));
   for (const { chunk, result } of extracted) {
@@ -287,7 +308,7 @@ export async function ingestPhoto(opts: {
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       created.entities += 1;
       const tempId = asString(ent.tempId);
@@ -326,14 +347,20 @@ export async function ingestPhoto(opts: {
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       created.assertions += 1;
     }
   }
 
-  if (opts.reindex !== false) await provider.rebuildIndexes();
   if (albumDid) created.entities += label && !opts.albumDid ? 1 : 0;
+  const embeddedChoice = extracted.find((item) => item.embedded)?.embedded;
+  if (embeddedChoice) {
+    await provider.fileVectors.writeStore({
+      provider: embeddedChoice.provider,
+      model: embeddedChoice.model,
+    });
+  }
 
   return {
     mode: "photo",
@@ -367,6 +394,7 @@ export async function ingestPhotos(opts: {
     analysis?: PhotoAnalysis;
   }>;
   label?: string;
+  projectIds?: string[];
   analyze?: (input: { filename: string; bytes: Buffer; mimeType: string }) => Promise<PhotoAnalysis>;
   profileId?: string;
   providerId?: string;
@@ -419,7 +447,7 @@ export async function ingestPhotos(opts: {
         extractor: opts.extractor,
         label,
         albumDid: albumId,
-        reindex: false,
+        reindex: true,
       });
       albumId ??= one.albumId;
       created.entities += one.created.entities;
@@ -465,12 +493,12 @@ export async function ingestPhotos(opts: {
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       created.assertions += 1;
     }
   } finally {
-    await provider.rebuildIndexes();
+    /* records are indexed as they are written */
   }
 
   return {
@@ -496,27 +524,35 @@ export async function ingestPhotos(opts: {
   };
 }
 
-async function extractChunks(opts: {
+async function analyzePhotoChunks(opts: {
   chunks: DocsChunk[];
   filename: string;
   extractor: DocsExtractor;
   errors: string[];
   folderLabel: string;
-}): Promise<Array<{ chunk: DocsChunk; result: MemoryExtractionResult }>> {
-  const extracted: Array<{ chunk: DocsChunk; result: MemoryExtractionResult }> = [];
-  for (const chunk of opts.chunks) {
-    try {
-      const result = await opts.extractor({
-        fileRelPath: opts.filename,
-        folderLabel: opts.folderLabel,
-        sectionTitle: chunk.title,
-        sectionText: chunk.text,
-      });
-      extracted.push({ chunk, result });
-    } catch (err) {
-      opts.errors.push(err instanceof Error ? err.message : String(err));
-      extracted.push({ chunk, result: emptyExtraction() });
-    }
-  }
-  return extracted;
+  root: string;
+}): Promise<
+  Array<{
+    chunk: DocsChunk;
+    result: MemoryExtractionResult;
+    embedded: { embedding: number[]; provider: string; model: string } | null;
+  }>
+> {
+  return mapPool(opts.chunks, CHUNK_ANALYSIS_CONCURRENCY, async (chunk) => {
+    const [result, embedded] = await Promise.all([
+      opts
+        .extractor({
+          fileRelPath: opts.filename,
+          folderLabel: opts.folderLabel,
+          sectionTitle: chunk.title,
+          sectionText: chunk.text,
+        })
+        .catch((err: unknown) => {
+          opts.errors.push(err instanceof Error ? err.message : String(err));
+          return emptyExtraction();
+        }),
+      embedPassage(opts.root, chunk.text),
+    ]);
+    return { chunk, result, embedded };
+  });
 }

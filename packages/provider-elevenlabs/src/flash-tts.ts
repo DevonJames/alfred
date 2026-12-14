@@ -16,6 +16,8 @@ export const DEFAULT_ALFRED_VOICE_ID = "qXcNpxDCD6dKvASibF0r";
 export interface ElevenLabsFlashOptions {
   apiKey: string;
   voiceId?: string;
+  /** Read the current voice id when a session opens, so Settings → Voice applies without a restart. */
+  resolveVoiceId?: () => string | undefined;
   modelId?: string;
   sampleRate?: number;
   /** Inject multi-context session for tests. */
@@ -98,7 +100,7 @@ export class ElevenLabsFlashTTSProvider implements TTSProvider {
     }
     return new ElevenLabsMultiContextSession({
       apiKey: this.options.apiKey,
-      voiceId: options?.voiceId ?? this.options.voiceId ?? DEFAULT_ALFRED_VOICE_ID,
+      voiceId: options?.voiceId ?? this.options.resolveVoiceId?.() ?? this.options.voiceId ?? DEFAULT_ALFRED_VOICE_ID,
       modelId: this.options.modelId ?? "eleven_flash_v2_5",
       sampleRate: options?.sampleRate ?? this.options.sampleRate ?? 24_000,
       wsUrl: this.options.wsUrl,

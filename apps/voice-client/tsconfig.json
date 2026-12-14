@@ -9,7 +9,10 @@
     "noEmit": true,
     "isolatedModules": true,
     "resolveJsonModule": true,
-    "types": ["vite/client"]
+    "types": ["vite/client"],
+    "paths": {
+      "@alfred/contracts": ["../../packages/contracts/src/index.ts"]
+    }
   },
   "include": ["src"]
 }

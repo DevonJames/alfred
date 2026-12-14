@@ -57,6 +57,7 @@ function RootLayoutNav() {
         <Stack.Screen name="forget" options={{ presentation: "modal" }} />
         <Stack.Screen name="notes/[id]" />
         <Stack.Screen name="notes/record" options={{ presentation: "modal" }} />
+        <Stack.Screen name="notes/upload" options={{ presentation: "modal" }} />
       </Stack>
     </ThemeProvider>
   );

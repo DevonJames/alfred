@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alfred // Intelligence Box</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+    <style>
+      :root { --bg:#0b0f14; --fg:#e8eef5; --muted:#8b9bb0; --line:#1c2733; --mint:#3dffc4; --warn:#e0c07e; --card:#101820; }
+      * { box-sizing: border-box; }
+      body { margin:0; min-height:100vh; font-family:"IBM Plex Mono", ui-monospace, monospace; background: radial-gradient(900px 480px at 8% -10%, #163049 0%, transparent 55%), var(--bg); color:var(--fg); padding:1.75rem 1.25rem 3rem; }
+      main { width:min(68rem, 100%); margin:0 auto; }
+      h1 { font-family:Syne, sans-serif; font-weight:800; letter-spacing:.03em; margin:0; }
+      h2 { font-family:Syne, sans-serif; font-size:1.05rem; margin:0 0 .7rem; }
+      .sub, .hint { color:var(--muted); font-size:.78rem; line-height:1.5; }
+      .head { display:flex; justify-content:space-between; gap:1rem; align-items:flex-end; flex-wrap:wrap; }
+      .pill { border:1px solid var(--line); border-radius:99px; padding:.25rem .7rem; font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); }
+      .pill.on { color:#062018; background:var(--mint); border-color:var(--mint); }
+      .pill.warn { color:var(--warn); border-color:rgba(224,192,126,.45); }
+      .grid { display:grid; grid-template-columns:1.15fr .85fr; gap:1rem; margin-top:1.2rem; }
+      @media (max-width: 860px) { .grid, .stats { grid-template-columns:1fr; } }
+      section { background:rgba(16,24,32,.72); border:1px solid var(--line); padding:1rem 1.05rem 1.1rem; }
+      .stats { display:grid; grid-template-columns:repeat(3, 1fr); gap:.6rem; margin-top:1rem; }
+      .stat strong { display:block; font-family:Syne, sans-serif; font-size:1.25rem; margin-top:.2rem; }
+      .stat span { color:var(--muted); font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; }
+      label { display:block; margin:.55rem 0 .2rem; color:var(--muted); font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; }
+      input, select, button, textarea { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:2px; }
+      input, select { width:100%; padding:.5rem .65rem; }
+      .row { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; }
+      button { padding:.5rem .8rem; cursor:pointer; }
+      button.primary { background:var(--mint); color:#062018; border-color:var(--mint); font-weight:600; }
+      button:disabled { opacity:.45; cursor:wait; }
+      .model { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.35rem .8rem; align-items:center; padding:.75rem 0; border-top:1px solid var(--line); }
+      .model .title { font-size:.82rem; line-height:1.35; overflow-wrap:anywhere; }
+      .model .meta { color:var(--muted); font-size:.72rem; margin-top:.15rem; }
+      table { width:100%; border-collapse:collapse; font-size:.78rem; }
+      th { text-align:left; color:var(--muted); font-weight:500; font-size:.66rem; letter-spacing:.12em; text-transform:uppercase; padding:.35rem .4rem; }
+      td { padding:.55rem .4rem; border-top:1px solid var(--line); vertical-align:middle; }
+      .actions { display:flex; gap:.35rem; flex-wrap:wrap; }
+      .actions button { padding:.3rem .5rem; font-size:.72rem; }
+      pre { margin:.4rem 0 0; padding:.7rem; background:#0a1016; border:1px solid var(--line); white-space:pre-wrap; word-break:break-all; font-size:.72rem; }
+      .switch { display:flex; gap:.5rem; }
+      .switch button.active { background:var(--mint); color:#062018; border-color:var(--mint); }
+      #status { min-height:1.2em; margin-top:.8rem; }
+      #status.error { color:var(--warn); }
+      .empty { color:var(--muted); font-size:.8rem; padding:.4rem 0; }
+      .bar { height:4px; background:#1c2733; margin-top:.35rem; }
+      .bar i { display:block; height:100%; background:var(--mint); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="head">
+        <div>
+          <h1>Intelligence Box</h1>
+          <p class="sub">Models stay on the workstation. Alfred starts them, and can run with nothing but that machine.</p>
+        </div>
+        <div id="presence" class="pill">Checking</div>
+      </div>
+      <div class="stats" id="stats"></div>
+      <div class="grid">
+        <section>
+          <h2>Models</h2>
+          <div id="models" class="empty">Looking for the workstation…</div>
+        </section>
+        <section>
+          <h2>How Alfred thinks</h2>
+          <p class="hint">Local only sends every model call — chat, notes, memory, vision, briefing — to the workstation. Cloud keeps the chat picker, and you can still choose a local model for one conversation.</p>
+          <div class="switch" style="margin-top:.8rem">
+            <button type="button" id="mode-cloud">Cloud allowed</button>
+            <button type="button" id="mode-local">Local only</button>
+          </div>
+          <p class="hint" id="mode-note"></p>
+          <h2 style="margin-top:1.2rem">Install a model</h2>
+          <label for="repo">Hugging Face repo</label>
+          <input id="repo" placeholder="bartowski/gemma-2-9b-it-GGUF" />
+          <label for="file">File</label>
+          <input id="file" placeholder="gemma-2-9b-it-Q4_K_M.gguf" />
+          <div class="row" style="margin-top:.7rem">
+            <button type="button" id="evaluate">Check fit</button>
+            <button type="button" class="primary" id="install">Download</button>
+            <button type="button" id="install-mac">Install Mac models</button>
+          </div>
+          <p class="hint">On this Mac, Install Mac models downloads Qwen3.6-35B-A3B 4-bit for everyday tool use and Qwen3.8-27B 4-bit for harder reasoning. oMLX serves them. The fast model is the one Alfred uses unless you press Use on the other.</p>
+          <p class="hint" id="fit"></p>
+          <div id="jobs"></div>
+        </section>
+      </div>
+      <section style="margin-top:1rem">
+        <h2>Workstation</h2>
+        <p class="hint">With this Alfred already running, open Terminal on the model machine. Paste the lines below into that window and press Return. The <code>export</code> lines apply only to that window. The last line starts the daemon, and it keeps calling this Mac.</p>
+        <label for="direct">Direct address (optional)</label>
+        <div class="row">
+          <input id="direct" placeholder="http://192.168.1.40:9097" />
+          <button type="button" id="save-direct">Save</button>
+        </div>
+        <pre id="env"></pre>
+        <div class="row" style="margin-top:.6rem">
+          <button type="button" id="rotate">New token</button>
+        </div>
+      </section>
+      <p id="status"></p>
+    </main>
+    <script src="/alfred-base.js"></script>
+    <script>
+      const api = (path) => (typeof alfredUrl === "function" ? alfredUrl(path) : path);
+      const statusEl = document.getElementById("status");
+      let state = null;
+      let timer = 0;
+
+      function setStatus(text, error) {
+        statusEl.textContent = text || "";
+        statusEl.className = error ? "error" : "";
+      }
+      function gb(bytes) {
+        if (!bytes) return "—";
+        return (bytes / 1024 ** 3).toFixed(1) + " GB";
+      }
+      function esc(value) {
+        return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]));
+      }
+      async function send(path, body) {
+        const res = await fetch(api(path), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body || {}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || data.message || "Request failed");
+        return data;
+      }
+      function render() {
+        const box = state.workstation;
+        const presence = document.getElementById("presence");
+        presence.textContent = box.online ? (box.via === "session" ? "Connected · outbound" : "Connected") : "Offline";
+        presence.className = "pill " + (box.online ? "on" : "warn");
+        const cpu = state.stats?.cpu;
+        const mem = state.stats?.memory;
+        const gpu = state.stats?.gpus?.[0];
+        document.getElementById("stats").innerHTML = [
+          ["CPU", cpu ? (cpu.usagePercent != null ? cpu.usagePercent + "%" : cpu.cores + " cores") : "—"],
+          ["Memory", mem ? gb(mem.freeBytes) + " free" : "—"],
+          ["GPU", gpu ? (gpu.name || "GPU") + (gpu.memoryTotalMb ? " · " + Math.round(gpu.memoryTotalMb / 1024) + " GB" : "") : "—"],
+        ].map(([label, value]) => `<div class="stat"><span>${label}</span><strong>${esc(value)}</strong></div>`).join("");
+        document.getElementById("mode-cloud").classList.toggle("active", !state.localOnly);
+        document.getElementById("mode-local").classList.toggle("active", state.localOnly);
+        document.getElementById("mode-cloud").disabled = state.forcedByPrivacy;
+        document.getElementById("mode-note").textContent = state.forcedByPrivacy
+          ? "Privacy is set to local only, so cloud models stay off until you change that on this Mac."
+          : state.localOnly
+            ? "Chat, notes, memory, photos, and briefing use the workstation. Live cloud voice stays off. Talk on a Mac uses Apple Speech and shows replies as text unless you add a local speech server."
+            : "Cloud models stay available. A running local model also appears in the Talk picker.";
+        const models = (state.models || []).slice().sort((a, b) => Number(b.bytes || 0) - Number(a.bytes || 0));
+        document.getElementById("models").innerHTML = models.length
+          ? models.map((model) => {
+              const title = model.name && model.name !== model.id ? model.name : String(model.id || "").replaceAll("--", "/");
+              const inUse = state.preferredModelId === model.id || state.preferredModelId === model.name;
+              return `<div class="model">
+                <div>
+                  <div class="title">${esc(title)}</div>
+                  <div class="meta">${gb(model.bytes)} · ${model.running ? esc(model.health) : "stopped"}</div>
+                </div>
+                <div class="actions">
+                  ${model.running
+                    ? `<button data-stop="${esc(model.id)}">Stop</button>`
+                    : `<button data-start="${esc(model.id)}" data-path="${esc(model.path)}">Start</button>`}
+                  <button data-use="${esc(model.id)}">${inUse ? "In use" : "Use"}</button>
+                  <button data-delete="${esc(model.path)}">Delete</button>
+                </div>
+              </div>`;
+            }).join("")
+          : `<div class="empty">${box.online ? "No models on the workstation yet." : "The workstation is not connected."}</div>`;
+        const jobs = (state.jobs || []).filter((job) => job.status === "queued" || job.status === "running");
+        document.getElementById("jobs").innerHTML = jobs.slice(0, 4).map((job) => `
+          <div style="margin-top:.7rem">
+            <div class="hint">${esc(job.modelId)} · ${esc(job.status)} · ${esc(job.message || "")}</div>
+            <div class="bar"><i style="width:${Math.round((job.progress || 0) * 100)}%"></i></div>
+          </div>`).join("");
+        document.getElementById("direct").value = box.directUrl || "";
+        const claim = state.claim || {};
+        const quote = (value) => "'" + String(value ?? "").split("'").join("'\\''") + "'";
+        document.getElementById("env").textContent = [
+          "cd ~/Documents/development/alfred/apps/intelligence-daemon",
+          `export INTELLIGENCE_DAEMON_TOKEN=${quote(box.token)}`,
+          `export ALFRED_WORKSTATION_TOKEN=${quote(box.token)}`,
+          `export ALFRED_DIRECT_URL=${quote(state.desktopUrl || "http://127.0.0.1:3000")}`,
+          `export ALFRED_SERVER_ID=${quote(claim.serverId || "")}`,
+          `export ALFRED_CLAIM_SECRET=${quote(claim.claimSecret || "")}`,
+          "pnpm intelligence-daemon",
+        ].join("\n");
+      }
+      async function refresh() {
+        const res = await fetch(api("/intelligence/api/state"));
+        state = await res.json();
+        render();
+        const busy = (state.jobs || []).some((job) => job.status === "queued" || job.status === "running");
+        clearTimeout(timer);
+        timer = setTimeout(refresh, busy ? 2000 : 8000);
+      }
+      document.getElementById("mode-cloud").onclick = () => send("/intelligence/api/mode", { modelMode: "cloud" }).then(refresh).catch((err) => setStatus(err.message, true));
+      document.getElementById("mode-local").onclick = () => send("/intelligence/api/mode", { modelMode: "local" }).then(refresh).catch((err) => setStatus(err.message, true));
+      document.getElementById("save-direct").onclick = () => send("/intelligence/api/direct", { directUrl: document.getElementById("direct").value }).then(() => { setStatus("Saved the direct address."); return refresh(); }).catch((err) => setStatus(err.message, true));
+      document.getElementById("rotate").onclick = () => {
+        if (!confirm("Replace the workstation token? The daemon will need the new one.")) return;
+        send("/intelligence/api/token/rotate").then(() => { setStatus("Token replaced. Update the daemon."); return refresh(); }).catch((err) => setStatus(err.message, true));
+      };
+      document.getElementById("evaluate").onclick = async () => {
+        const model = document.getElementById("file").value.trim() || document.getElementById("repo").value.trim();
+        setStatus("Checking fit…");
+        try {
+          const fit = await send("/intelligence/api/models/evaluate", { model, contextSize: 8192 });
+          document.getElementById("fit").textContent = fit.error
+            ? fit.error
+            : `${fit.quantization} needs about ${fit.neededGiB} GB. Fit: ${fit.fit}. About ${fit.availableGiB} GB is free for it.`;
+          setStatus("");
+        } catch (err) {
+          setStatus(err.message, true);
+        }
+      };
+      document.getElementById("install-mac").onclick = async () => {
+        setStatus("Downloading the two Mac models. This is about 36 GB and keeps going if you leave the page.");
+        try {
+          const result = await send("/intelligence/api/models/install-mac", {});
+          if (result.ok === false) throw new Error(result.error || "oMLX did not start the downloads");
+          setStatus("Downloads started.");
+          refresh();
+        } catch (err) {
+          setStatus(err.message, true);
+        }
+      };
+      document.getElementById("install").onclick = async () => {
+        const sourceRef = document.getElementById("repo").value.trim();
+        const fileName = document.getElementById("file").value.trim();
+        if (!sourceRef || !fileName) return setStatus("Enter a repo and a file name.", true);
+        setStatus("Download started.");
+        try {
+          await send("/intelligence/api/models/install", { modelId: fileName.replace(/\.gguf$/i, ""), sourceType: "huggingface", sourceRef, fileName });
+          refresh();
+        } catch (err) {
+          setStatus(err.message, true);
+        }
+      };
+      document.getElementById("models").onclick = async (event) => {
+        const button = event.target.closest("button");
+        if (!button) return;
+        try {
+          if (button.dataset.start) {
+            setStatus("Starting…");
+            await send("/intelligence/api/models/start", { modelId: button.dataset.start, path: button.dataset.path, contextSize: 8192, gpuLayers: 99 });
+          } else if (button.dataset.stop) {
+            await send("/intelligence/api/models/stop", { modelId: button.dataset.stop });
+          } else if (button.dataset.use) {
+            await send("/intelligence/api/prefer", { modelId: button.dataset.use });
+          } else if (button.dataset.delete) {
+            if (!confirm("Delete this file from the workstation?")) return;
+            await send("/intelligence/api/models/delete", { path: button.dataset.delete });
+          }
+          setStatus("");
+          refresh();
+        } catch (err) {
+          setStatus(err.message, true);
+        }
+      };
+      refresh().catch((err) => setStatus(err.message, true));
+    </script>
+  </body>
+</html>

@@ -732,6 +732,7 @@
       let unified = false;
       let board = null;
       let blocks = [];
+      let blocksTemporarilyDisabled = false;
       let reminders = [];
       let selectedDay = "";
       let placing = null;
@@ -1151,21 +1152,6 @@
 
       const BLOCK_PX = 1.75;
 
-      function blockAt(startMin, endMin, dayBlocks) {
-        let chosen = null;
-        let best = 0;
-        for (const block of dayBlocks) {
-          const start = clockMinutes(block.start);
-          const end = clockMinutes(block.end);
-          const overlap = Math.min(endMin, end) - Math.max(startMin, start);
-          if (overlap > best) {
-            best = overlap;
-            chosen = block;
-          }
-        }
-        return chosen;
-      }
-
       function blockNode(block, events, timeZone, showCalendar, target, dayIso) {
         const start = clockMinutes(block.start);
         const end = clockMinutes(block.end);
@@ -1298,14 +1284,23 @@
         const grouped = new Map();
         const outside = [];
         for (const event of timed) {
-          const block = blockAt(localMinutes(event.start, timeZone), endMinutes(event, timeZone, dayIso), dayBlocks);
-          if (!block) {
+          const startMin = localMinutes(event.start, timeZone);
+          const endMin = endMinutes(event, timeZone, dayIso);
+          // An event can sit in every block it overlaps so real calendars can cross seams.
+          const hosts = dayBlocks.filter((block) => {
+            const start = clockMinutes(block.start);
+            const end = clockMinutes(block.end);
+            return Math.min(endMin, end) - Math.max(startMin, start) > 0;
+          });
+          if (!hosts.length) {
             outside.push(event);
             continue;
           }
-          const list = grouped.get(block.id) || [];
-          list.push(event);
-          grouped.set(block.id, list);
+          for (const block of hosts) {
+            const list = grouped.get(block.id) || [];
+            list.push(event);
+            grouped.set(block.id, list);
+          }
         }
         const sequence = [
           ...dayBlocks.map((block) => ({ kind: "block", at: clockMinutes(block.start), block })),
@@ -1496,6 +1491,13 @@
           return;
         }
         hint.textContent = calendars.length > 4 ? "Scroll sideways for the rest of the calendars." : "";
+        if (blocksTemporarilyDisabled) {
+          hint.textContent = "Time blocks are temporarily disabled. Turn them back on under Blocks.";
+        }
+        const blocksLink = document.getElementById("blocks-link");
+        if (blocksLink) {
+          blocksLink.textContent = blocksTemporarilyDisabled ? "Blocks · off" : "Blocks";
+        }
         if (unified) {
           const events = calendars
             .flatMap((calendar) =>
@@ -1744,7 +1746,8 @@
         if (!res.ok) throw new Error(board.error || `Failed to load (${res.status})`);
         const blockRes = await fetch(api("/agenda/blocks"));
         const blockBody = await blockRes.json().catch(() => ({}));
-        blocks = blockBody.blocks || [];
+        blocksTemporarilyDisabled = blockBody.temporarilyDisabled === true;
+        blocks = blocksTemporarilyDisabled ? [] : blockBody.blocks || [];
         if (view === "week") weekDate = board.focusDate || weekDate;
         else dayDate = board.focusDate || dayDate;
         saveViewState();

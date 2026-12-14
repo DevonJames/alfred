@@ -1,3 +1,5 @@
+import { isChatUtterance } from "./lookup-gate.js";
+
 export type MarketsIntent =
   | { kind: "crypto"; cryptoId?: string }
   | { kind: "metals"; metalSymbol: "gold" | "silver" };
@@ -26,7 +28,7 @@ export function looksLikeMarketsTask(text: string): boolean {
  */
 export function parseMarketsIntent(text: string): MarketsIntent | null {
   const raw = text.trim();
-  if (!raw || TALKING_ABOUT_TOOL.test(raw)) return null;
+  if (!raw || isChatUtterance(raw) || TALKING_ABOUT_TOOL.test(raw)) return null;
 
   const wantsCrypto = CRYPTO_NOUN.test(raw);
   const wantsMetals = METALS_NOUN.test(raw);

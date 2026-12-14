@@ -6,6 +6,7 @@ import type { TaggedHash } from "../hashing.js";
 import { collectDrefs } from "../dref.js";
 import { displayLabel } from "../schema-org.js";
 import type { MemoryRevision } from "../schemas.js";
+import { isPersonalRevision, projectIdsOf, type MemoryScope } from "../../projects.js";
 import type { PackageStore } from "../package-store.js";
 import type { ArtifactStore } from "../artifact-store.js";
 
@@ -125,11 +126,26 @@ export class SqliteMemoryIndex {
         reminder_snoozed_until TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS record_projects (
+        record_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        PRIMARY KEY (record_id, project_id)
+      );
+
       CREATE INDEX IF NOT EXISTS idx_records_type ON records(record_type);
       CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
       CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
       CREATE INDEX IF NOT EXISTS idx_edges_pred ON edges(predicate);
+      CREATE INDEX IF NOT EXISTS idx_record_projects_project ON record_projects(project_id);
     `);
+    const cols = db.prepare("PRAGMA table_info(records)").all() as Array<{ name: string }>;
+    const names = new Set(cols.map((col) => col.name));
+    if (!names.has("personal")) {
+      db.exec("ALTER TABLE records ADD COLUMN personal INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!names.has("entity_class")) {
+      db.exec("ALTER TABLE records ADD COLUMN entity_class TEXT");
+    }
 
     // FTS5 — recreate-safe via separate helper
     const ftsExists = db
@@ -168,8 +184,9 @@ export class SqliteMemoryIndex {
     const insertRecord = db.prepare(`
       INSERT INTO records (
         id, logical_id, current_revision, record_type, schema_type, name,
-        owner_id, visibility, created_at, updated_at, learned_at, search_text
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        owner_id, visibility, created_at, updated_at, learned_at, search_text,
+        personal, entity_class
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertRev = db.prepare(`
       INSERT INTO revisions (record_id, revision_hash, previous_revision, canonical_path, created_at)
@@ -223,9 +240,12 @@ export class SqliteMemoryIndex {
         current.updatedAt,
         current.learnedAt ?? null,
         searchText,
+        isPersonalRevision(current) ? 1 : 0,
+        typeof current.alfred?.entityClass === "string" ? current.alfred.entityClass : null,
       );
 
       insertFts.run(current.id, name, searchText, current.type);
+      this.writeProjectRows(db, current);
 
       for (const revHash of await packages.listRevisions(logicalId)) {
         assertCurrent();
@@ -287,6 +307,25 @@ export class SqliteMemoryIndex {
    */
   indexRevision(current: MemoryRevision, packages: PackageStore): void {
     const db = this.open();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      this.indexRevisionUnlocked(db, current, packages);
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
+  }
+
+  private indexRevisionUnlocked(
+    db: SqliteDatabase,
+    current: MemoryRevision,
+    packages: PackageStore,
+  ): void {
     const logicalOnly = current.id.replace(/^did:memory:/, "").split("#")[0]!;
     const name = displayLabel(current);
     const searchText = buildSearchText(current);
@@ -297,13 +336,15 @@ export class SqliteMemoryIndex {
     db.prepare("DELETE FROM reminders WHERE record_id = ?").run(current.id);
     db.prepare("DELETE FROM records_fts WHERE record_id = ?").run(current.id);
     db.prepare("DELETE FROM revisions WHERE record_id = ?").run(current.id);
+    db.prepare("DELETE FROM record_projects WHERE record_id = ?").run(current.id);
     db.prepare("DELETE FROM records WHERE id = ? OR logical_id = ?").run(current.id, logicalOnly);
 
     db.prepare(
       `INSERT INTO records (
         id, logical_id, current_revision, record_type, schema_type, name,
-        owner_id, visibility, created_at, updated_at, learned_at, search_text
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        owner_id, visibility, created_at, updated_at, learned_at, search_text,
+        personal, entity_class
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       current.id,
       logicalOnly,
@@ -317,7 +358,10 @@ export class SqliteMemoryIndex {
       current.updatedAt,
       current.learnedAt ?? null,
       searchText,
+      isPersonalRevision(current) ? 1 : 0,
+      typeof current.alfred?.entityClass === "string" ? current.alfred.entityClass : null,
     );
+    this.writeProjectRows(db, current);
 
     db.prepare(
       `INSERT INTO records_fts (record_id, name, search_text, record_type) VALUES (?, ?, ?, ?)`,
@@ -399,7 +443,77 @@ export class SqliteMemoryIndex {
     db.prepare("DELETE FROM reminders WHERE record_id = ?").run(id);
     db.prepare("DELETE FROM records_fts WHERE record_id = ?").run(id);
     db.prepare("DELETE FROM revisions WHERE record_id = ?").run(id);
+    db.prepare("DELETE FROM record_projects WHERE record_id = ? OR record_id LIKE ?").run(
+      id,
+      `did:memory:${logicalOnly}%`,
+    );
     db.prepare("DELETE FROM records WHERE id = ? OR logical_id = ?").run(id, logicalOnly);
+  }
+
+  applyMembership(current: MemoryRevision): void {
+    const db = this.open();
+    db.prepare("UPDATE records SET personal = ?, entity_class = ? WHERE id = ?").run(
+      isPersonalRevision(current) ? 1 : 0,
+      typeof current.alfred?.entityClass === "string" ? current.alfred.entityClass : null,
+      current.id,
+    );
+    db.prepare("DELETE FROM record_projects WHERE record_id = ?").run(current.id);
+    this.writeProjectRows(db, current);
+  }
+
+  private writeProjectRows(db: SqliteDatabase, current: MemoryRevision): void {
+    for (const projectId of projectIdsOf(current)) {
+      db.prepare(
+        "INSERT OR IGNORE INTO record_projects (record_id, project_id) VALUES (?, ?)",
+      ).run(current.id, projectId);
+    }
+  }
+
+  listByEntityClass(entityClass: string): RecordRow[] {
+    const db = this.open();
+    return db
+      .prepare(
+        `SELECT * FROM records WHERE entity_class = ? ORDER BY name COLLATE NOCASE, id`,
+      )
+      .all(entityClass) as RecordRow[];
+  }
+
+  /**
+   * Keep ids that the chat is allowed to see. Missing scope, or global, keeps every id.
+   * A project chat keeps that project, All, and personal facts. None keeps only All.
+   */
+  filterToScope(ids: string[], scope?: MemoryScope): string[] {
+    if (!ids.length) return [];
+    if (!scope?.projectId && scope?.mode !== "none") return ids;
+    const db = this.open();
+    const unique = [...new Set(ids)];
+    const personal = new Set<string>();
+    const projects = new Map<string, Set<string>>();
+    for (let i = 0; i < unique.length; i += 200) {
+      const slice = unique.slice(i, i + 200);
+      const marks = slice.map(() => "?").join(",");
+      const rows = db
+        .prepare(`SELECT id, personal FROM records WHERE id IN (${marks})`)
+        .all(...slice) as Array<{ id: string; personal: number | null }>;
+      for (const row of rows) {
+        if (row.personal) personal.add(row.id);
+      }
+      const membership = db
+        .prepare(`SELECT record_id, project_id FROM record_projects WHERE record_id IN (${marks})`)
+        .all(...slice) as Array<{ record_id: string; project_id: string }>;
+      for (const row of membership) {
+        const set = projects.get(row.record_id) ?? new Set<string>();
+        set.add(row.project_id);
+        projects.set(row.record_id, set);
+      }
+    }
+    return ids.filter((id) => {
+      const member = projects.get(id);
+      if (scope?.projectId) {
+        return personal.has(id) || Boolean(member?.has(scope.projectId) || member?.has("all"));
+      }
+      return Boolean(member?.has("all"));
+    });
   }
 
   searchFts(query: string, limit = 20): Array<{ record_id: string; rank: number }> {
@@ -473,6 +587,20 @@ export class SqliteMemoryIndex {
     return db
       .prepare("SELECT * FROM records WHERE record_type = ? LIMIT ?")
       .all(recordType, limit) as RecordRow[];
+  }
+
+  /** Episode rows from audio notes — ids only, no search_text blobs. */
+  listAudioNoteEpisodes(limit = 500): Array<Pick<RecordRow, "id" | "name" | "created_at">> {
+    const db = this.open();
+    return db
+      .prepare(
+        `SELECT id, name, created_at FROM records
+         WHERE record_type = 'Episode'
+           AND (search_text LIKE '%audio_note%' OR search_text LIKE '%audio note%')
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(limit) as Array<Pick<RecordRow, "id" | "name" | "created_at">>;
   }
 
   findBySearchSubstring(substr: string, limit = 40): RecordRow[] {
@@ -595,6 +723,8 @@ export interface RecordRow {
   updated_at: string | null;
   learned_at: string | null;
   search_text: string | null;
+  personal?: number | null;
+  entity_class?: string | null;
 }
 
 export interface EdgeRow {
@@ -685,6 +815,12 @@ function buildSearchText(r: MemoryRevision): string {
       parts.push("audio note", "recording", "transcript", "meeting", "audio_note");
     }
   }
+  if (prov.extractionMethod === "audio_note_photo" || r.schemaType === "https://schema.org/ImageObject") {
+    parts.push("photo", "image", "still", "note still", "screenshot", "ImageObject");
+  }
+  if (prov.extractionMethod === "audio_note_video" || r.schemaType === "https://schema.org/VideoObject") {
+    parts.push("video", "clip", "note video", "recorded video", "VideoObject");
+  }
   if (typeof prov.sourcePath === "string") parts.push(prov.sourcePath);
   if (typeof prov.relPath === "string") parts.push(prov.relPath);
   if (typeof prov.originalFilename === "string") parts.push(prov.originalFilename);
@@ -697,7 +833,7 @@ function buildSearchText(r: MemoryRevision): string {
   return parts.join(" ");
 }
 
-function toFtsQuery(text: string): string | null {
+export function toFtsQuery(text: string): string | null {
   const tokens = text
     .toLowerCase()
     .split(/[^a-z0-9]+/)

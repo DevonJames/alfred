@@ -7,6 +7,9 @@ import { hashBytes } from "./oip-local/hashing.js";
 import { SCHEMA_ORG } from "./oip-local/schema-org.js";
 import type { MemoryRevision } from "./oip-local/schemas.js";
 import { photoMimeFromFilename, type PhotoAnalysis } from "./photo-analyze.js";
+import { embedPassage } from "./embeddings/embed.js";
+import { CHUNK_ANALYSIS_CONCURRENCY, mapPool } from "./pool.js";
+import { ambientProjectMembership, runWithProjectIds } from "./projects.js";
 
 export const AUDIO_NOTE_TEMPLATES = ["meeting", "brainstorm", "checkin", "freeform"] as const;
 export type AudioNoteTemplate = (typeof AUDIO_NOTE_TEMPLATES)[number];
@@ -54,6 +57,29 @@ export interface AudioNotePhoto {
   analysisStatus: AudioNotePhotoAnalysisStatus;
   analysis?: AudioNotePhotoAnalysis;
   analysisError?: string;
+  sourceVideoId?: string;
+}
+
+export interface AudioNoteVideo {
+  id: string;
+  artifactId: string;
+  fileEntityId: string | null;
+  filename: string;
+  mimeType: string;
+  offsetSeconds: number;
+  durationSeconds: number;
+  audioFileOffsetSeconds: number;
+  capturedAt: string;
+  posterPhotoId?: string;
+}
+
+/** A spoken aside with Alfred, captured while a live note was paused. */
+export interface AudioNoteAside {
+  id: string;
+  offsetSeconds: number;
+  audioFileOffsetSeconds: number;
+  durationSeconds: number;
+  transcript: string;
 }
 
 export interface AudioNoteIngestResult {
@@ -121,6 +147,16 @@ export function audioMimeFromFilename(filename: string, fallback?: string): stri
   return fallback?.trim() || "audio/mp4";
 }
 
+export function videoMimeFromFilename(filename: string, fallback?: string): string {
+  if (fallback && fallback.startsWith("video/")) return fallback;
+  const ext = filename.toLowerCase().split(".").pop() ?? "";
+  if (ext === "mp4" || ext === "m4v") return "video/mp4";
+  if (ext === "mov") return "video/quicktime";
+  if (ext === "webm") return "video/webm";
+  if (ext === "avi") return "video/x-msvideo";
+  return fallback?.trim() || "video/mp4";
+}
+
 export async function upsertAudioNoteFolderEntity(
   provider: OipLocalMemoryProvider,
   label: string,
@@ -149,7 +185,7 @@ export async function upsertAudioNoteFolderEntity(
     const current = await provider.packages.readCurrent(hit.logical_id);
     if (current) return current;
   }
-  return provider.createRecord("Entity", body, undefined, { reindex: false });
+  return provider.createRecord("Entity", body);
 }
 
 export function emptyAudioNoteMetadata(template: AudioNoteTemplate = "freeform"): AudioNoteMetadata {
@@ -209,7 +245,11 @@ export function chunkTranscript(text: string): Array<{ key: string; title: strin
     }));
 }
 
-function providerFor(opts: { profileId?: string; providerId?: string }): {
+function providerFor(opts: {
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): {
   provider: OipLocalMemoryProvider;
   profileId: string;
   providerId: string;
@@ -220,6 +260,9 @@ function providerFor(opts: { profileId?: string; providerId?: string }): {
     opts.providerId ?? process.env.ALFRED_MEMORY_PROVIDER_ID ?? OIP_LOCAL_MEMORY_PROVIDER_ID;
   if (providerId !== OIP_LOCAL_MEMORY_PROVIDER_ID && providerId !== "memory.oip-local") {
     throw new Error("Audio note ingest requires the local OIP memory provider");
+  }
+  if (opts.provider) {
+    return { provider: opts.provider, profileId, providerId, root: opts.provider.rootDir };
   }
   const root = defaultOipMemoryRoot(profileId);
   return { provider: new OipLocalMemoryProvider(root), profileId, providerId, root };
@@ -234,6 +277,13 @@ function episodeSchema(opts: {
   mimeType: string;
   durationSeconds?: number;
   photos?: AudioNotePhoto[];
+  videos?: AudioNoteVideo[];
+  expectedVideos?: number;
+  expectedAsides?: number;
+  asides?: AudioNoteAside[];
+  videoAudioStitched?: boolean;
+  expandedSummary?: string;
+  expandedTakeaways?: string[];
 }): Record<string, unknown> {
   return {
     "@type": "Event",
@@ -251,6 +301,13 @@ function episodeSchema(opts: {
     originalFilename: opts.filename,
     ...(opts.durationSeconds != null ? { durationSeconds: opts.durationSeconds } : {}),
     ...(opts.photos?.length ? { photos: opts.photos } : {}),
+    ...(opts.videos?.length ? { videos: opts.videos } : {}),
+    ...(opts.expectedVideos && opts.expectedVideos > 0 ? { expectedVideos: opts.expectedVideos } : {}),
+    ...(opts.expectedAsides && opts.expectedAsides > 0 ? { expectedAsides: opts.expectedAsides } : {}),
+    ...(opts.asides?.length ? { asides: opts.asides } : {}),
+    ...(opts.videoAudioStitched ? { videoAudioStitched: true } : {}),
+    ...(opts.expandedSummary?.trim() ? { expandedSummary: opts.expandedSummary.trim() } : {}),
+    ...(opts.expandedTakeaways?.length ? { expandedTakeaways: opts.expandedTakeaways } : {}),
   };
 }
 
@@ -279,6 +336,12 @@ async function writeObservations(
     },
   };
 
+  const queued: Array<{
+    name: string;
+    text: string;
+    extractionMethod: string;
+    extra: Record<string, unknown>;
+  }> = [];
   const add = async (
     name: string,
     text: string,
@@ -287,26 +350,7 @@ async function writeObservations(
   ) => {
     const cleaned = text.trim();
     if (!cleaned) return;
-    await provider.createRecord(
-      "Observation",
-      {
-        ...base,
-        name,
-        text: cleaned,
-        schema: { "@type": "CreativeWork", name, text: cleaned },
-        provenance: audioNoteProvenance({
-          filename: opts.filename,
-          contentHash: opts.contentHash,
-          learnedAt: opts.learnedAt,
-          noteName: opts.title,
-          extractionMethod,
-        }),
-        ...extra,
-      },
-      undefined,
-      { reindex: false },
-    );
-    count += 1;
+    queued.push({ name, text: cleaned, extractionMethod, extra });
   };
 
   if (opts.metadata.location) {
@@ -337,6 +381,44 @@ async function writeObservations(
   for (const chunk of chunkTranscript(opts.transcript)) {
     await add(`${opts.title} · ${chunk.title}`, chunk.text, "audio_note_transcript");
   }
+  const embedded = await mapPool(queued, CHUNK_ANALYSIS_CONCURRENCY, (job) =>
+    embedPassage(provider.path, job.text),
+  );
+  for (let i = 0; i < queued.length; i++) {
+    const job = queued[i]!;
+    const rec = await provider.createRecord(
+      "Observation",
+      {
+        ...base,
+        name: job.name,
+        text: job.text,
+        schema: { "@type": "CreativeWork", name: job.name, text: job.text },
+        provenance: audioNoteProvenance({
+          filename: opts.filename,
+          contentHash: opts.contentHash,
+          learnedAt: opts.learnedAt,
+          noteName: opts.title,
+          extractionMethod: job.extractionMethod,
+        }),
+        ...job.extra,
+      },
+    );
+    count += 1;
+    const vector = embedded[i];
+    if (!vector) continue;
+    await provider.fileVectors.upsertScoped({
+      recordId: rec.id,
+      revision: rec.revision,
+      text: job.text,
+      embedding: vector.embedding,
+      personal: false,
+      embeddingProvider: vector.provider,
+    });
+  }
+  const stored = embedded.find((item) => item);
+  if (stored) {
+    await provider.fileVectors.writeStore({ provider: stored.provider, model: stored.model });
+  }
   return count;
 }
 
@@ -350,6 +432,7 @@ export async function storeAudioNoteFile(opts: {
   mimeType?: string;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
   noteName?: string;
 }): Promise<{
   artifactId: string;
@@ -369,38 +452,32 @@ export async function storeAudioNoteFile(opts: {
     mimeType,
     originalFilename: opts.filename,
     name: opts.filename,
-    reindex: false,
   });
 
-  const file = await provider.createRecord(
-    "Entity",
-    {
+  const file = await provider.createRecord("Entity", {
+    name: opts.filename,
+    text: noteName,
+    schemaType: SCHEMA_ORG.AudioObject,
+    schema: {
+      "@type": "AudioObject",
       name: opts.filename,
-      text: noteName,
-      schemaType: SCHEMA_ORG.AudioObject,
-      schema: {
-        "@type": "AudioObject",
-        name: opts.filename,
-        encodingFormat: mimeType,
-        description: noteName,
-      },
-      alfred: { entityClass: "audio_note_file", visibility: "private" as const, confidence: 1 },
-      learnedAt,
-      contentHash,
-      originalFilename: opts.filename,
-      mimeType,
-      provenance: audioNoteProvenance({
-        filename: opts.filename,
-        contentHash,
-        learnedAt,
-        noteName,
-        extractionMethod: "audio_note_file",
-      }),
-      drefs: { sourceArtifact: artifact.id },
+      encodingFormat: mimeType,
+      description: noteName,
     },
-    undefined,
-    { reindex: false },
-  );
+    alfred: { entityClass: "audio_note_file", visibility: "private" as const, confidence: 1 },
+    learnedAt,
+    contentHash,
+    originalFilename: opts.filename,
+    mimeType,
+    provenance: audioNoteProvenance({
+      filename: opts.filename,
+      contentHash,
+      learnedAt,
+      noteName,
+      extractionMethod: "audio_note_file",
+    }),
+    drefs: { sourceArtifact: artifact.id },
+  });
 
   return {
     artifactId: artifact.id,
@@ -423,9 +500,17 @@ export async function beginAudioNote(opts: {
   folderDid?: string;
   recordedAt?: string;
   durationSeconds?: number;
+  expectedVideos?: number;
+  expectedAsides?: number;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
+  projectIds?: string[];
 }): Promise<AudioNoteIngestResult> {
+  if (opts.projectIds?.length && !ambientProjectMembership()) {
+    const { projectIds, ...rest } = opts;
+    return runWithProjectIds(projectIds, () => beginAudioNote(rest));
+  }
   const stored = await storeAudioNoteFile(opts);
   const learnedAt = opts.recordedAt ?? new Date().toISOString();
   const title = opts.title?.trim() || opts.filename.replace(/\.[^.]+$/, "") || "Audio note";
@@ -447,6 +532,8 @@ export async function beginAudioNote(opts: {
         filename: opts.filename,
         mimeType: stored.mimeType,
         durationSeconds: opts.durationSeconds,
+        expectedVideos: opts.expectedVideos,
+        expectedAsides: opts.expectedAsides,
       }),
       alfred: {
         entityClass: metadata.template,
@@ -469,8 +556,6 @@ export async function beginAudioNote(opts: {
         ...(opts.folderDid ? { isPartOf: opts.folderDid } : {}),
       },
     },
-    undefined,
-    { reindex: true },
   );
 
   return {
@@ -486,7 +571,74 @@ export async function beginAudioNote(opts: {
   };
 }
 
-/** Patch transcript mid-job so the Notes UI can show progress on a long rental. */
+/** Patch note fields without rewriting transcript, photos, or learned-at. */
+export async function patchAudioNoteDetails(opts: {
+  episodeId: string;
+  title?: string;
+  metadata: AudioNoteMetadata;
+  expandedSummary?: string | null;
+  expandedTakeaways?: string[];
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): Promise<void> {
+  const { provider } = providerFor(opts);
+  const current = await provider.resolveRef(opts.episodeId);
+  if (!current || current.type !== "Episode") {
+    throw new Error(`Audio note episode not found: ${opts.episodeId}`);
+  }
+  const schema = { ...(current.schema ?? {}) } as Record<string, unknown>;
+  const title = opts.title?.trim() || current.name || "Audio note";
+  schema.name = title;
+  schema.description = opts.metadata.summary;
+  schema.takeaways = opts.metadata.takeaways;
+  schema.nextSteps = opts.metadata.nextSteps;
+  schema.openQuestions = opts.metadata.openQuestions;
+  schema.attendees = opts.metadata.attendees;
+  schema.template = opts.metadata.template;
+  if (opts.metadata.location?.trim()) schema.location = opts.metadata.location.trim();
+  else delete schema.location;
+  if (opts.expandedSummary !== undefined) {
+    const expanded = (opts.expandedSummary ?? "").trim();
+    if (expanded) schema.expandedSummary = expanded;
+    else delete schema.expandedSummary;
+  }
+  if (opts.expandedTakeaways !== undefined) {
+    schema.expandedTakeaways = opts.expandedTakeaways.map((item) => item.trim()).filter(Boolean);
+  }
+  await provider.updateRecord(opts.episodeId, {
+    name: title,
+    text: opts.metadata.summary || current.text,
+    schema,
+    alfred: {
+      ...(current.alfred ?? {}),
+      entityClass: opts.metadata.template,
+      visibility: "private",
+      confidence: 1,
+    },
+  });
+}
+
+/** Write the expanded companion summary without touching the brief summary or takeaways. */
+export async function updateAudioNoteExpanded(opts: {
+  episodeId: string;
+  summary: string;
+  takeaways: string[];
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): Promise<void> {
+  const { provider } = providerFor(opts);
+  const current = await provider.resolveRef(opts.episodeId);
+  if (!current || current.type !== "Episode") {
+    throw new Error(`Audio note episode not found: ${opts.episodeId}`);
+  }
+  const schema = { ...(current.schema ?? {}) } as Record<string, unknown>;
+  schema.expandedSummary = opts.summary.trim();
+  schema.expandedTakeaways = opts.takeaways.map((item) => item.trim()).filter(Boolean);
+  await provider.updateRecord(opts.episodeId, { schema });
+}
+
 export async function updateAudioNoteProgress(opts: {
   episodeId: string;
   transcript: string;
@@ -494,6 +646,7 @@ export async function updateAudioNoteProgress(opts: {
   durationSeconds?: number;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
 }): Promise<void> {
   const { provider } = providerFor(opts);
   const current = await provider.resolveRef(opts.episodeId);
@@ -502,11 +655,7 @@ export async function updateAudioNoteProgress(opts: {
   schema.transcript = opts.transcript;
   if (opts.processingStatus) schema.processingStatus = opts.processingStatus;
   if (opts.durationSeconds != null) schema.durationSeconds = opts.durationSeconds;
-  await provider.updateRecord(
-    opts.episodeId,
-    { schema },
-    { reindex: false },
-  );
+  await provider.updateRecord(opts.episodeId, { schema });
 }
 
 export async function completeAudioNote(opts: {
@@ -517,8 +666,14 @@ export async function completeAudioNote(opts: {
   processingStatus?: AudioNoteProcessingStatus;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
   writeObservations?: boolean;
+  projectIds?: string[];
 }): Promise<AudioNoteIngestResult> {
+  if (opts.projectIds?.length && !ambientProjectMembership()) {
+    const { projectIds, ...rest } = opts;
+    return runWithProjectIds(projectIds, () => completeAudioNote(rest));
+  }
   const { provider, providerId, root } = providerFor(opts);
   const current = await provider.resolveRef(opts.episodeId);
   if (!current || current.type !== "Episode") {
@@ -542,12 +697,29 @@ export async function completeAudioNote(opts: {
     current.contentHash ||
     "";
   const title = opts.title?.trim() || current.name || filename.replace(/\.[^.]+$/, "");
-  const learnedAt = new Date().toISOString();
+  const learnedAt =
+    (typeof current.provenance?.learnedAt === "string" && current.provenance.learnedAt) ||
+    current.learnedAt ||
+    current.createdAt ||
+    new Date().toISOString();
   const processingStatus = opts.processingStatus ?? "completed";
   const durationSeconds =
     typeof schema.durationSeconds === "number" ? schema.durationSeconds : undefined;
   const latest = await provider.resolveRef(opts.episodeId);
-  const photos = photosFromSchema((latest?.schema ?? schema) as Record<string, unknown>);
+  const latestSchema = (latest?.schema ?? schema) as Record<string, unknown>;
+  const photos = photosFromSchema(latestSchema);
+  const videos = videosFromSchema(latestSchema);
+  const expectedVideos =
+    typeof latestSchema.expectedVideos === "number" ? latestSchema.expectedVideos : undefined;
+  const expectedAsides =
+    typeof latestSchema.expectedAsides === "number" ? latestSchema.expectedAsides : undefined;
+  const asides = asidesFromSchema(latestSchema);
+  const videoAudioStitched = latestSchema.videoAudioStitched === true;
+  const expandedSummary =
+    typeof latestSchema.expandedSummary === "string" ? latestSchema.expandedSummary : undefined;
+  const expandedTakeaways = Array.isArray(latestSchema.expandedTakeaways)
+    ? latestSchema.expandedTakeaways.map((item) => String(item)).filter((item) => item.trim())
+    : undefined;
 
   const updated = await provider.updateRecord(
     opts.episodeId,
@@ -563,6 +735,13 @@ export async function completeAudioNote(opts: {
         mimeType,
         durationSeconds,
         photos,
+        videos,
+        expectedVideos,
+        expectedAsides,
+        asides,
+        videoAudioStitched,
+        expandedSummary,
+        expandedTakeaways,
       }),
       alfred: {
         ...(current.alfred ?? {}),
@@ -578,7 +757,6 @@ export async function completeAudioNote(opts: {
         extractionMethod: "audio_note_episode",
       },
     },
-    { reindex: false },
   );
 
   let observations = 0;
@@ -594,7 +772,6 @@ export async function completeAudioNote(opts: {
       episodeId: updated.id,
     });
   }
-  await provider.rebuildIndexes();
 
   return {
     mode: "audio_note",
@@ -625,7 +802,14 @@ export async function ingestAudioNote(opts: {
   durationSeconds?: number;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
+  projectIds?: string[];
 }): Promise<AudioNoteIngestResult> {
+  if (opts.projectIds?.length && !ambientProjectMembership()) {
+    const { projectIds, ...rest } = opts;
+    return runWithProjectIds(projectIds, () => ingestAudioNote(rest));
+  }
+  const { provider } = providerFor(opts);
   const started = await beginAudioNote({
     filename: opts.filename,
     bytes: opts.bytes,
@@ -637,6 +821,7 @@ export async function ingestAudioNote(opts: {
     durationSeconds: opts.durationSeconds,
     profileId: opts.profileId,
     providerId: opts.providerId,
+    provider,
   });
 
   return completeAudioNote({
@@ -646,6 +831,7 @@ export async function ingestAudioNote(opts: {
     title: opts.title?.trim() || started.filename.replace(/\.[^.]+$/, ""),
     profileId: opts.profileId,
     providerId: opts.providerId,
+    provider,
   }).then((done) => ({
     ...done,
     artifactId: started.artifactId,
@@ -686,6 +872,11 @@ export function audioNoteFromEpisode(rev: MemoryRevision): {
   updatedAt: string;
   filename: string | null;
   photos: AudioNotePhoto[];
+  videos: AudioNoteVideo[];
+  expectedVideos: number;
+  videoAudioStitched: boolean;
+  expandedSummary: string | null;
+  expandedTakeaways: string[];
 } {
   const schema = (rev.schema ?? {}) as Record<string, unknown>;
   const templateRaw = typeof schema.template === "string" ? schema.template : "freeform";
@@ -737,6 +928,18 @@ export function audioNoteFromEpisode(rev: MemoryRevision): {
       rev.originalFilename ||
       null,
     photos: photosFromSchema(schema),
+    videos: videosFromSchema(schema),
+    expectedVideos: typeof schema.expectedVideos === "number" && schema.expectedVideos > 0
+      ? Math.round(schema.expectedVideos)
+      : 0,
+    videoAudioStitched: schema.videoAudioStitched === true,
+    expandedSummary:
+      typeof schema.expandedSummary === "string" && schema.expandedSummary.trim()
+        ? schema.expandedSummary.trim()
+        : null,
+    expandedTakeaways: Array.isArray(schema.expandedTakeaways)
+      ? schema.expandedTakeaways.map((item) => String(item)).filter((item) => item.trim())
+      : [],
   };
 }
 
@@ -756,6 +959,63 @@ export function photosFromSchema(schema: Record<string, unknown> | null | undefi
   return schema.photos.map(normalizeAudioNotePhoto).filter((photo): photo is AudioNotePhoto => Boolean(photo));
 }
 
+export function asidesFromSchema(schema: Record<string, unknown> | null | undefined): AudioNoteAside[] {
+  if (!schema || !Array.isArray(schema.asides)) return [];
+  const asides: AudioNoteAside[] = [];
+  for (const raw of schema.asides) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as Record<string, unknown>;
+    const transcript = typeof row.transcript === "string" ? row.transcript.trim() : "";
+    if (!transcript) continue;
+    const offsetSeconds = typeof row.offsetSeconds === "number" && Number.isFinite(row.offsetSeconds)
+      ? Math.max(0, Math.round(row.offsetSeconds))
+      : 0;
+    const audioFileOffsetSeconds =
+      typeof row.audioFileOffsetSeconds === "number" && Number.isFinite(row.audioFileOffsetSeconds)
+        ? Math.max(0, row.audioFileOffsetSeconds)
+        : offsetSeconds;
+    const durationSeconds = typeof row.durationSeconds === "number" && Number.isFinite(row.durationSeconds)
+      ? Math.max(0, Math.round(row.durationSeconds))
+      : 0;
+    const id = typeof row.id === "string" && row.id.trim() ? row.id.trim() : `aside-${asides.length + 1}`;
+    asides.push({ id, offsetSeconds, audioFileOffsetSeconds, durationSeconds, transcript });
+  }
+  return asides;
+}
+
+export async function saveAudioNoteAsides(opts: {
+  episodeId: string;
+  asides: AudioNoteAside[];
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): Promise<AudioNoteAside[]> {
+  const { provider } = providerFor(opts);
+  const current = await provider.resolveRef(opts.episodeId);
+  if (!current || current.type !== "Episode") throw new Error("Note not found");
+  const schema = { ...(current.schema ?? {}) } as Record<string, unknown>;
+  const asides = asidesFromSchema({ asides: opts.asides });
+  schema.asides = asides;
+  await provider.updateRecord(opts.episodeId, { schema });
+  return asides;
+}
+
+export async function loadAudioNoteAsides(opts: {
+  episodeId: string;
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): Promise<AudioNoteAside[]> {
+  const { provider } = providerFor(opts);
+  const current = await provider.resolveRef(opts.episodeId);
+  return asidesFromSchema((current?.schema ?? null) as Record<string, unknown> | null);
+}
+
+export function videosFromSchema(schema: Record<string, unknown> | null | undefined): AudioNoteVideo[] {
+  if (!schema || !Array.isArray(schema.videos)) return [];
+  return schema.videos.map(normalizeAudioNoteVideo).filter((video): video is AudioNoteVideo => Boolean(video));
+}
+
 export async function attachAudioNotePhoto(opts: {
   episodeId: string;
   filename: string;
@@ -766,8 +1026,10 @@ export async function attachAudioNotePhoto(opts: {
   analysis?: AudioNotePhotoAnalysis;
   analysisStatus?: AudioNotePhotoAnalysisStatus;
   analysisError?: string;
+  sourceVideoId?: string;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
 }): Promise<AudioNotePhoto> {
   const { provider } = providerFor(opts);
   const current = await provider.resolveRef(opts.episodeId);
@@ -783,46 +1045,58 @@ export async function attachAudioNotePhoto(opts: {
   const contentHash = hashBytes(opts.bytes);
   const schema = { ...(current.schema ?? {}) } as Record<string, unknown>;
   const title = current.name || "Audio note";
+  const offsetLabel = formatAudioNoteOffset(opts.offsetSeconds);
+  const displayName = `${title} · still at ${offsetLabel}`;
+  const description = opts.analysis?.summary || `${title} still captured at ${offsetLabel} in the recording.`;
 
   const artifact = await provider.putArtifactBytes(opts.bytes, {
     mimeType,
     originalFilename: filename,
-    name: filename,
-    reindex: false,
+    name: displayName,
+  });
+  await provider.updateRecord(artifact.id, {
+    name: displayName,
+    text: description,
+    originalFilename: filename,
+    mimeType,
+    drefs: { isPartOf: current.id },
+    provenance: audioNoteProvenance({
+      filename,
+      contentHash,
+      learnedAt,
+      noteName: title,
+      extractionMethod: "audio_note_photo",
+    }),
   });
 
-  const file = await provider.createRecord(
-    "Entity",
-    {
-      name: filename,
-      text: opts.analysis?.summary || `${title} still at ${formatAudioNoteOffset(opts.offsetSeconds)}`,
-      schemaType: SCHEMA_ORG.ImageObject,
-      schema: {
-        "@type": "ImageObject",
-        name: filename,
-        encodingFormat: mimeType,
-        description: opts.analysis?.summary || title,
-      },
-      alfred: { entityClass: "audio_note_photo", visibility: "private" as const, confidence: 1 },
-      learnedAt,
-      contentHash,
+  const file = await provider.createRecord("Entity", {
+    name: displayName,
+    text: description,
+    schemaType: SCHEMA_ORG.ImageObject,
+    schema: {
+      "@type": "ImageObject",
+      name: displayName,
+      encodingFormat: mimeType,
+      description,
       originalFilename: filename,
-      mimeType,
-      provenance: audioNoteProvenance({
-        filename,
-        contentHash,
-        learnedAt,
-        noteName: title,
-        extractionMethod: "audio_note_photo",
-      }),
-      drefs: {
-        sourceArtifact: artifact.id,
-        isPartOf: current.id,
-      },
     },
-    undefined,
-    { reindex: false },
-  );
+    alfred: { entityClass: "audio_note_photo", visibility: "private" as const, confidence: 1 },
+    learnedAt,
+    contentHash,
+    originalFilename: filename,
+    mimeType,
+    provenance: audioNoteProvenance({
+      filename,
+      contentHash,
+      learnedAt,
+      noteName: title,
+      extractionMethod: "audio_note_photo",
+    }),
+    drefs: {
+      sourceArtifact: artifact.id,
+      isPartOf: current.id,
+    },
+  });
 
   const photo: AudioNotePhoto = {
     id: artifact.id,
@@ -835,6 +1109,7 @@ export async function attachAudioNotePhoto(opts: {
     analysisStatus: opts.analysisStatus ?? (opts.analysis ? "completed" : "pending"),
     ...(opts.analysis ? { analysis: opts.analysis } : {}),
     ...(opts.analysisError ? { analysisError: opts.analysisError } : {}),
+    ...(opts.sourceVideoId?.trim() ? { sourceVideoId: opts.sourceVideoId.trim() } : {}),
   };
   const latest = await provider.resolveRef(opts.episodeId);
   const latestSchema = { ...(latest?.schema ?? schema) } as Record<string, unknown>;
@@ -842,7 +1117,13 @@ export async function attachAudioNotePhoto(opts: {
   latestPhotos.push(photo);
   latestSchema.photos = latestPhotos;
 
-  await provider.updateRecord(opts.episodeId, { schema: latestSchema }, { reindex: false });
+  await provider.updateRecord(opts.episodeId, {
+    schema: latestSchema,
+    drefs: {
+      ...(latest?.drefs ?? current.drefs ?? {}),
+      hasPart: appendDref(latest?.drefs?.hasPart ?? current.drefs?.hasPart, file.id),
+    },
+  });
   if (photo.analysisStatus === "completed" && photo.analysis) {
     await writePhotoObservation(provider, {
       title,
@@ -854,7 +1135,6 @@ export async function attachAudioNotePhoto(opts: {
       photo,
     });
   }
-  await provider.rebuildIndexes();
   return photo;
 }
 
@@ -866,6 +1146,7 @@ export async function updateAudioNotePhoto(opts: {
   analysisError?: string;
   profileId?: string;
   providerId?: string;
+  provider?: OipLocalMemoryProvider;
 }): Promise<AudioNotePhoto | null> {
   const { provider } = providerFor(opts);
   const current = await provider.resolveRef(opts.episodeId);
@@ -886,7 +1167,7 @@ export async function updateAudioNotePhoto(opts: {
   };
   photos[index] = next;
   schema.photos = photos;
-  await provider.updateRecord(opts.episodeId, { schema }, { reindex: false });
+  await provider.updateRecord(opts.episodeId, { schema });
 
   const shouldWrite =
     next.analysisStatus === "completed" &&
@@ -908,8 +1189,176 @@ export async function updateAudioNotePhoto(opts: {
       photo: next,
     });
   }
-  await provider.rebuildIndexes();
   return next;
+}
+
+export async function attachAudioNoteVideo(opts: {
+  episodeId: string;
+  filename: string;
+  bytes: Buffer;
+  mimeType?: string;
+  offsetSeconds: number;
+  durationSeconds: number;
+  audioFileOffsetSeconds?: number;
+  capturedAt?: string;
+  posterPhotoId?: string;
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): Promise<AudioNoteVideo> {
+  const { provider } = providerFor(opts);
+  const current = await provider.resolveRef(opts.episodeId);
+  if (!current || current.type !== "Episode") {
+    throw new Error(`Audio note episode not found: ${opts.episodeId}`);
+  }
+
+  const filename = opts.filename.trim() || `note-video-${Date.now()}.mp4`;
+  const mimeType = opts.mimeType?.startsWith("video/")
+    ? opts.mimeType
+    : videoMimeFromFilename(filename);
+  const learnedAt = opts.capturedAt?.trim() || new Date().toISOString();
+  const contentHash = hashBytes(opts.bytes);
+  const title = current.name || "Audio note";
+  const offsetLabel = formatAudioNoteOffset(opts.offsetSeconds);
+  const displayName = `${title} · video at ${offsetLabel}`;
+
+  const artifact = await provider.putArtifactBytes(opts.bytes, {
+    mimeType,
+    originalFilename: filename,
+    name: displayName,
+  });
+  await provider.updateRecord(artifact.id, {
+    name: displayName,
+    text: displayName,
+    originalFilename: filename,
+    mimeType,
+    drefs: { isPartOf: current.id },
+    provenance: audioNoteProvenance({
+      filename,
+      contentHash,
+      learnedAt,
+      noteName: title,
+      extractionMethod: "audio_note_video",
+    }),
+  });
+
+  const file = await provider.createRecord("Entity", {
+    name: displayName,
+    text: displayName,
+    schemaType: SCHEMA_ORG.VideoObject,
+    schema: {
+      "@type": "VideoObject",
+      name: displayName,
+      encodingFormat: mimeType,
+      description: `${title} video captured at ${offsetLabel} in the recording.`,
+      originalFilename: filename,
+    },
+    alfred: { entityClass: "audio_note_video", visibility: "private" as const, confidence: 1 },
+    learnedAt,
+    contentHash,
+    originalFilename: filename,
+    mimeType,
+    provenance: audioNoteProvenance({
+      filename,
+      contentHash,
+      learnedAt,
+      noteName: title,
+      extractionMethod: "audio_note_video",
+    }),
+    drefs: {
+      sourceArtifact: artifact.id,
+      isPartOf: current.id,
+    },
+  });
+
+  const video: AudioNoteVideo = {
+    id: artifact.id,
+    artifactId: artifact.id,
+    fileEntityId: file.id,
+    filename,
+    mimeType,
+    offsetSeconds: Math.max(0, Math.round(opts.offsetSeconds || 0)),
+    durationSeconds: Math.max(0, Math.round(opts.durationSeconds || 0)),
+    audioFileOffsetSeconds: Math.max(
+      0,
+      typeof opts.audioFileOffsetSeconds === "number" && Number.isFinite(opts.audioFileOffsetSeconds)
+        ? opts.audioFileOffsetSeconds
+        : opts.offsetSeconds || 0,
+    ),
+    capturedAt: learnedAt,
+    ...(opts.posterPhotoId?.trim() ? { posterPhotoId: opts.posterPhotoId.trim() } : {}),
+  };
+  const latest = await provider.resolveRef(opts.episodeId);
+  const latestSchema = { ...(latest?.schema ?? current.schema ?? {}) } as Record<string, unknown>;
+  const latestVideos = videosFromSchema(latestSchema);
+  latestVideos.push(video);
+  latestSchema.videos = latestVideos;
+
+  await provider.updateRecord(
+    opts.episodeId,
+    {
+      schema: latestSchema,
+      drefs: {
+        ...(latest?.drefs ?? current.drefs ?? {}),
+        hasPart: appendDref(latest?.drefs?.hasPart ?? current.drefs?.hasPart, file.id),
+      },
+    },
+  );
+  return video;
+}
+
+export async function replaceAudioNoteFile(opts: {
+  episodeId: string;
+  bytes: Buffer;
+  filename: string;
+  mimeType?: string;
+  durationSeconds?: number;
+  videoAudioStitched?: boolean;
+  profileId?: string;
+  providerId?: string;
+  provider?: OipLocalMemoryProvider;
+}): Promise<void> {
+  const { provider } = providerFor(opts);
+  const current = await provider.resolveRef(opts.episodeId);
+  if (!current || current.type !== "Episode") {
+    throw new Error(`Audio note episode not found: ${opts.episodeId}`);
+  }
+  const filename = opts.filename.trim() || "recording-stitched.wav";
+  const mimeType = audioMimeFromFilename(filename, opts.mimeType);
+  const contentHash = hashBytes(opts.bytes);
+  const artifact = await provider.putArtifactBytes(opts.bytes, {
+    mimeType,
+    originalFilename: filename,
+    name: filename,
+  });
+  const schema = { ...(current.schema ?? {}) } as Record<string, unknown>;
+  schema.encodingFormat = mimeType;
+  schema.originalFilename = filename;
+  if (opts.durationSeconds != null) schema.durationSeconds = opts.durationSeconds;
+  if (opts.videoAudioStitched) schema.videoAudioStitched = true;
+
+  const fileEntityId = firstRef(current.drefs?.recording);
+  if (fileEntityId) {
+    await provider.updateRecord(fileEntityId, {
+      name: filename,
+      contentHash,
+      originalFilename: filename,
+      mimeType,
+      drefs: {
+        ...((await provider.resolveRef(fileEntityId))?.drefs ?? {}),
+        sourceArtifact: artifact.id,
+      },
+    });
+  }
+
+  await provider.updateRecord(opts.episodeId, {
+    schema,
+    drefs: {
+      ...(current.drefs ?? {}),
+      sourceArtifact: artifact.id,
+      ...(fileEntityId ? { recording: fileEntityId } : {}),
+    },
+  });
 }
 
 function normalizeAudioNotePhoto(raw: unknown): AudioNotePhoto | null {
@@ -943,6 +1392,44 @@ function normalizeAudioNotePhoto(raw: unknown): AudioNotePhoto | null {
     ...(analysis ? { analysis } : {}),
     ...(typeof rec.analysisError === "string" && rec.analysisError.trim()
       ? { analysisError: rec.analysisError }
+      : {}),
+    ...(typeof rec.sourceVideoId === "string" && rec.sourceVideoId.trim()
+      ? { sourceVideoId: rec.sourceVideoId.trim() }
+      : {}),
+  };
+}
+
+function normalizeAudioNoteVideo(raw: unknown): AudioNoteVideo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === "string" && rec.id.trim()
+    ? rec.id.trim()
+    : typeof rec.artifactId === "string" && rec.artifactId.trim()
+      ? rec.artifactId.trim()
+      : "";
+  if (!id) return null;
+  return {
+    id,
+    artifactId: typeof rec.artifactId === "string" && rec.artifactId.trim() ? rec.artifactId.trim() : id,
+    fileEntityId: typeof rec.fileEntityId === "string" && rec.fileEntityId.trim() ? rec.fileEntityId.trim() : null,
+    filename: typeof rec.filename === "string" && rec.filename.trim() ? rec.filename.trim() : "note-video.mp4",
+    mimeType: typeof rec.mimeType === "string" && rec.mimeType.trim() ? rec.mimeType.trim() : "video/mp4",
+    offsetSeconds: typeof rec.offsetSeconds === "number" && Number.isFinite(rec.offsetSeconds)
+      ? Math.max(0, Math.round(rec.offsetSeconds))
+      : 0,
+    durationSeconds: typeof rec.durationSeconds === "number" && Number.isFinite(rec.durationSeconds)
+      ? Math.max(0, Math.round(rec.durationSeconds))
+      : 0,
+    audioFileOffsetSeconds: typeof rec.audioFileOffsetSeconds === "number" && Number.isFinite(rec.audioFileOffsetSeconds)
+      ? Math.max(0, rec.audioFileOffsetSeconds)
+      : typeof rec.offsetSeconds === "number" && Number.isFinite(rec.offsetSeconds)
+        ? Math.max(0, rec.offsetSeconds)
+        : 0,
+    capturedAt: typeof rec.capturedAt === "string" && rec.capturedAt.trim()
+      ? rec.capturedAt
+      : new Date().toISOString(),
+    ...(typeof rec.posterPhotoId === "string" && rec.posterPhotoId.trim()
+      ? { posterPhotoId: rec.posterPhotoId.trim() }
       : {}),
   };
 }
@@ -1009,8 +1496,6 @@ async function writePhotoObservation(
         extractionMethod: "audio_note_photo",
       }),
     },
-    undefined,
-    { reindex: false },
   );
 }
 
@@ -1021,6 +1506,20 @@ function parseNoteDueDate(raw?: string): string | null {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return null;
   return parsed.toISOString().slice(0, 10);
+}
+
+function appendDref(current: unknown, id: string): string | string[] {
+  const list: string[] = [];
+  const add = (value: unknown) => {
+    if (typeof value === "string" && value.trim() && !list.includes(value.trim())) {
+      list.push(value.trim());
+    } else if (Array.isArray(value)) {
+      value.forEach(add);
+    }
+  };
+  add(current);
+  add(id);
+  return list.length <= 1 ? (list[0] ?? id) : list;
 }
 
 function firstRef(value: unknown): string | null {

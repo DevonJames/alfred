@@ -1,8 +1,11 @@
 /**
  * 3D memory graph (beta) — ForceGraph3D + amber nebula look.
+ * Graph mode lays nodes on three nested spheres (see memory-sphere-layout.js).
  * Reuses classic /memory/graph/data and node APIs.
  */
 (() => {
+  const sidebarEmbed = new URLSearchParams(location.search).get("embed") === "1";
+
   function apiUrl(path) {
     return typeof alfredUrl === "function" ? alfredUrl(path) : path;
   }
@@ -25,20 +28,55 @@
   const LINK_NEAR = "rgba(180, 140, 70, 0.22)";
   const LINK_HOT = "#ffe29a";
   const LINK_BASE = "rgba(196, 150, 70, 0.18)";
+
+  function fadeColor(color, alpha) {
+    const text = String(color || "").trim();
+    const hex = text.match(/^#([0-9a-f]{6})$/i);
+    if (hex) {
+      const n = hex[1];
+      return `rgba(${parseInt(n.slice(0, 2), 16)},${parseInt(n.slice(2, 4), 16)},${parseInt(n.slice(4, 6), 16)},${alpha})`;
+    }
+    const rgba = text.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?/i);
+    if (rgba) {
+      const base = rgba[4] == null ? 1 : Number(rgba[4]);
+      return `rgba(${rgba[1]},${rgba[2]},${rgba[3]},${(base * alpha).toFixed(3)})`;
+    }
+    return `rgba(138,125,104,${alpha})`;
+  }
   const LINK_HIGHWAY = "rgba(232, 180, 90, 0.45)";
+
+  const isPublicEmbed = window.ALFRED_GRAPH_EMBED?.public === true;
 
   const state = {
     raw: null,
-    types: new Set(["Entity", "Assertion"]),
+    types: new Set(
+      isPublicEmbed
+        ? ["Entity", "Organization", "Episode", "Assertion", "Observation", "Artifact"]
+        : ["Entity", "Episode", "Assertion"],
+    ),
     query: "",
     queryB: "",
     queryDate: "",
+    queryAddedFrom: "",
+    queryAddedTo: "",
+    addedMode: "day",
+    /** Observation subtypes. Transcripts start off so takeaways stay readable. */
+    observationKinds: new Set(
+      isPublicEmbed
+        ? ["takeaway", "transcript", "summary", "action", "question", "photo", "other"]
+        : ["takeaway", "summary", "action", "question", "photo", "other"],
+    ),
     bridge: null,
     matchA: new Set(),
     matchB: new Set(),
     matchDate: new Set(),
+    matchAdded: 0,
     egoId: null,
     focusId: null,
+    activityFocus: null,
+    activityNear: null,
+    blinkOn: false,
+    lastLit: null,
     nodes: [],
     links: [],
     graph: null,
@@ -75,14 +113,18 @@
   const elOverlayName = document.getElementById("detail-overlay-name");
   const elOverlayText = document.getElementById("detail-overlay-text");
   const elEmpty = document.getElementById("empty");
-  const elEmptyTitle = elEmpty.querySelector("h2");
+  const elEmptyTitle = elEmpty?.querySelector("h2");
   const elEmptyLead = document.getElementById("empty-lead");
   const elEmptyDiag = document.getElementById("empty-diag");
   const elQ = document.getElementById("q");
   const elQ2 = document.getElementById("q2");
   const elQDate = document.getElementById("qDate");
+  const elQAddedFrom = document.getElementById("qAddedFrom");
+  const elQAddedTo = document.getElementById("qAddedTo");
+  const elAddedModes = document.getElementById("added-modes");
   const elBridgeHint = document.getElementById("bridge-hint");
   const elDateHint = document.getElementById("date-hint");
+  const elAddedHint = document.getElementById("added-hint");
   const elJob = document.getElementById("job-progress");
   const elJobTitle = document.getElementById("job-progress-title");
   const elJobLabel = document.getElementById("job-progress-label");
@@ -247,35 +289,136 @@
     return fromGraph || fromState || null;
   }
 
-  function flyToNode(idOrNode, opts = {}) {
+  let cameraFrame = 0;
+  let refitWhenSettled = false;
+
+  /**
+   * Put the orbit target on the nodes and sit the camera far enough back that
+   * those nodes fill the view. The bundled graph helper cannot do this: its
+   * fit always looks at the world origin, and its animated move starts the
+   * look-at a thousand units in front of the camera, past the cloud.
+   */
+  function aimCamera(nodes, opts = {}) {
     const Graph = state.graph;
     if (!Graph) return;
+    const pts = (nodes || []).filter(
+      (n) => n && Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z),
+    );
+    if (!pts.length) return;
+    const look = opts.lookAt && Number.isFinite(opts.lookAt.x) ? opts.lookAt : null;
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (const n of pts) {
+      cx += n.x;
+      cy += n.y;
+      cz += n.z;
+    }
+    cx /= pts.length;
+    cy /= pts.length;
+    cz /= pts.length;
+    const lx = look ? look.x : cx;
+    const ly = look ? look.y : cy;
+    const lz = look ? look.z : cz;
+    let radius = 0;
+    for (const n of pts) {
+      radius = Math.max(radius, Math.hypot(n.x - lx, n.y - ly, n.z - lz));
+    }
+    radius = Math.max(radius, 8);
+
+    const camera = Graph.camera();
+    const controls = Graph.controls?.();
+    const aspect = camera.aspect > 0.05 ? camera.aspect : 1;
+    const vFov = ((camera.fov || 50) * Math.PI) / 180;
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+    const half = Math.min(vFov, hFov) / 2;
+    const margin = opts.margin ?? 1.2;
+    const distance = (radius / Math.tan(half)) * margin;
+
+    const targetNow = controls?.target;
+    let dx = camera.position.x - (targetNow?.x || 0);
+    let dy = camera.position.y - (targetNow?.y || 0);
+    let dz = camera.position.z - (targetNow?.z || 0);
+    let len = Math.hypot(dx, dy, dz);
+    if (len < 1e-3) {
+      dx = 0.4;
+      dy = 0.75;
+      dz = 0.55;
+      len = Math.hypot(dx, dy, dz);
+    }
+    dx /= len;
+    dy /= len;
+    dz /= len;
+    const to = { x: lx + dx * distance, y: ly + dy * distance, z: lz + dz * distance };
+    const from = { x: camera.position.x, y: camera.position.y, z: camera.position.z };
+    const fromLook = {
+      x: Number.isFinite(targetNow?.x) ? targetNow.x : 0,
+      y: Number.isFinite(targetNow?.y) ? targetNow.y : 0,
+      z: Number.isFinite(targetNow?.z) ? targetNow.z : 0,
+    };
+    const ms = opts.ms ?? 700;
+    const token = ++cameraFrame;
+    const start = performance.now();
+    const step = (now) => {
+      if (token !== cameraFrame) return;
+      const t = ms <= 0 ? 1 : Math.min(1, (now - start) / ms);
+      const e = 1 - (1 - t) * (1 - t);
+      const px = from.x + (to.x - from.x) * e;
+      const py = from.y + (to.y - from.y) * e;
+      const pz = from.z + (to.z - from.z) * e;
+      const tx = fromLook.x + (lx - fromLook.x) * e;
+      const ty = fromLook.y + (ly - fromLook.y) * e;
+      const tz = fromLook.z + (lz - fromLook.z) * e;
+      camera.position.set(px, py, pz);
+      if (controls?.target) {
+        controls.target.set(tx, ty, tz);
+        controls.update();
+      } else {
+        camera.lookAt(tx, ty, tz);
+      }
+      if (t < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    if (opts.settled || !opts.afterLayout) return;
+    refitWhenSettled = true;
+    window.setTimeout(() => {
+      refitWhenSettled = false;
+    }, 4000);
+  }
+
+  function graphNodes() {
+    return state.graph?.graphData?.()?.nodes || state.nodes || [];
+  }
+
+  function flyToNode(idOrNode, opts = {}) {
     const node =
       typeof idOrNode === "string" || idOrNode == null
         ? liveNode(idOrNode)
-        : Number.isFinite(idOrNode.x)
+        : Number.isFinite(idOrNode?.x)
           ? idOrNode
-          : liveNode(idOrNode.id);
-    if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y) || !Number.isFinite(node.z)) {
-      return;
-    }
-    const dist = opts.dist ?? 220;
-    const ms = opts.ms ?? 700;
-    // Keep look-at on the node; seat camera above/back so UI chrome doesn't cover it
-    Graph.cameraPosition(
-      {
-        x: node.x + dist * 0.15,
-        y: node.y + dist * 0.85,
-        z: node.z + dist * 0.7,
-      },
-      { x: node.x, y: node.y, z: node.z },
-      ms,
-    );
+          : liveNode(idOrNode?.id);
+    if (!node || !Number.isFinite(node.x)) return;
+    const around = opts.around?.length ? opts.around : [node];
+    aimCamera(around, { lookAt: node, margin: opts.margin ?? 1.35, ms: opts.ms ?? 700 });
   }
 
   function isOrganizationNode(node) {
     if (String(node?.type || "").trim() !== "Entity") return false;
     return String(node?.schemaType || "").toLowerCase().includes("organization");
+  }
+
+  function observationKind(node) {
+    if (String(node?.type || "").trim() !== "Observation") return "";
+    const label = String(node.label || "");
+    const tail = label.includes(" · ") ? label.split(" · ").slice(1).join(" · ") : label;
+    const kind = tail.trim().toLowerCase();
+    if (kind.startsWith("transcript")) return "transcript";
+    if (kind.startsWith("takeaway")) return "takeaway";
+    if (kind.startsWith("summary")) return "summary";
+    if (kind.startsWith("action")) return "action";
+    if (kind.startsWith("question")) return "question";
+    if (kind.startsWith("photo")) return "photo";
+    return "other";
   }
 
   function nodePassesTypeFilter(node, types) {
@@ -285,6 +428,10 @@
       const isOrg = isOrganizationNode(node);
       if (isOrg) return types.has("Organization");
       return types.has("Entity");
+    }
+    if (t === "Observation") {
+      if (!types.has("Observation")) return false;
+      return state.observationKinds.has(observationKind(node));
     }
     return types.has(t);
   }
@@ -301,10 +448,90 @@
       .replaceAll('"', "&quot;");
   }
 
+  function formatNoteOffset(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds) || 0));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) {
+      return `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    }
+    return `${minutes}:${String(secs).padStart(2, "0")}`;
+  }
+
+  function parseAudioNote(data) {
+    const rev = data?.revision || {};
+    const schema = rev.schema || {};
+    const type = String(rev.type || data?.index?.record_type || "");
+    const isNote =
+      type === "Episode" &&
+      (rev.provenance?.sourceType === "audio_note" ||
+        (schema["@type"] === "Event" &&
+          typeof schema.transcript === "string" &&
+          schema.processingStatus != null));
+    if (!isNote) return null;
+    return {
+      id: data.index?.id || rev.id,
+      title: data.index?.name || rev.name || schema.name || "Audio note",
+      summary: (typeof schema.description === "string" && schema.description) || rev.text || "",
+      takeaways: Array.isArray(schema.takeaways) ? schema.takeaways.map((item) => String(item)) : [],
+      photos: Array.isArray(data.notePhotos) && data.notePhotos.length
+        ? data.notePhotos
+        : Array.isArray(schema.photos) ? schema.photos : [],
+      videos: Array.isArray(schema.videos) ? schema.videos : [],
+    };
+  }
+
+  function noteMediaUrl(note, item, kind) {
+    if (item?.url) return apiUrl(item.url);
+    const artifactId = item?.artifactId || item?.id;
+    if (artifactId) return apiUrl(`/memory/graph/artifact/${encodeURIComponent(artifactId)}`);
+    const id = encodeURIComponent(note.id);
+    const itemId = encodeURIComponent(item?.id || "");
+    return apiUrl(`/notes/${id}/${kind}/${itemId}`);
+  }
+
+  function renderNoteMedia(note) {
+    const photos = note.photos || [];
+    const videos = note.videos || [];
+    const takeaways = note.takeaways || [];
+    const stills = photos
+      .map((photo) => {
+        const caption = `${formatNoteOffset(photo.offsetSeconds)}${photo.analysis?.summary ? ` · ${photo.analysis.summary}` : ""}`;
+        return `<figure>
+          <img src="${escapeHtml(noteMediaUrl(note, photo, "photos"))}" alt="${escapeHtml(photo.filename || "Still")}" />
+          <figcaption>${escapeHtml(caption)}</figcaption>
+        </figure>`;
+      })
+      .join("");
+    const clips = videos
+      .map((video) => {
+        const duration = video.durationSeconds ? ` · ${formatNoteOffset(video.durationSeconds)}` : "";
+        return `<figure>
+          <video controls src="${escapeHtml(noteMediaUrl(note, video, "videos"))}"></video>
+          <figcaption>Video at ${escapeHtml(formatNoteOffset(video.offsetSeconds))}${escapeHtml(duration)}</figcaption>
+        </figure>`;
+      })
+      .join("");
+    const summary = note.summary
+      ? `<p class="note-summary">${escapeHtml(note.summary)}</p>`
+      : "";
+    const takeawayHtml = takeaways.length
+      ? `<ul class="note-takeaways">${takeaways.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
+      : "";
+    if (!summary && !takeawayHtml && !stills && !clips) return "";
+    return `<div class="note-pane">
+      ${summary}
+      ${takeawayHtml}
+      ${stills || clips ? `<div class="note-stills">${stills}${clips}</div>` : ""}
+    </div>`;
+  }
+
   function setEmpty(show, title, lead) {
+    if (!elEmpty) return;
     elEmpty.classList.toggle("show", !!show);
-    if (title) elEmptyTitle.textContent = title;
-    if (lead != null) elEmptyLead.innerHTML = lead;
+    if (title && elEmptyTitle) elEmptyTitle.textContent = title;
+    if (lead != null && elEmptyLead) elEmptyLead.innerHTML = lead;
   }
 
   function linkEndId(end) {
@@ -514,7 +741,7 @@
           if (keep.has(nid) || grow.has(nid)) return;
           const n = byId.get(nid);
           if (!n) return;
-          if (n.type === "Entity" || n.type === "Assertion") grow.add(nid);
+          if (isPublicEmbed || n.type === "Entity" || n.type === "Assertion") grow.add(nid);
         };
         if (keep.has(s)) tryAdd(t);
         if (keep.has(t)) tryAdd(s);
@@ -584,18 +811,83 @@
     elDateHint.textContent = `${n} date match${n === 1 ? "" : "es"} for “${q}” (names ↔ numbers).`;
   }
 
+  function nodeAddedAt(node) {
+    return node?.addedAt || "";
+  }
+
+  function nodeAddedInRange(node, range) {
+    return window.AlfredDateQuery?.isoInCalendarRange?.(nodeAddedAt(node), range) === true;
+  }
+
+  function resolveAddedRange() {
+    const a = state.queryAddedFrom.trim();
+    const b = state.queryAddedTo.trim();
+    if (!a && !b) return null;
+    if (a && b) return a <= b ? { start: a, end: b } : { start: b, end: a };
+    const day = a || b;
+    if (state.addedMode === "from") return { start: day, end: "" };
+    if (state.addedMode === "until") return { start: "", end: day };
+    return { start: day, end: day };
+  }
+
+  function addedRangeLabel(range) {
+    if (!range) return "";
+    if (range.start && range.end && range.start === range.end) return `on ${range.start}`;
+    if (range.start && range.end) return `from ${range.start} through ${range.end}`;
+    if (range.start) return `on or after ${range.start}`;
+    if (range.end) return `on or before ${range.end}`;
+    return "";
+  }
+
+  function syncAddedModes() {
+    if (!elAddedModes) return;
+    const a = state.queryAddedFrom.trim();
+    const b = state.queryAddedTo.trim();
+    elAddedModes.dataset.locked = a && b ? "1" : "";
+    elAddedModes.querySelectorAll("[data-added-mode]").forEach((btn) => {
+      btn.classList.toggle("on", btn.getAttribute("data-added-mode") === state.addedMode);
+    });
+  }
+
+  function updateAddedHint() {
+    if (!elAddedHint) return;
+    elAddedHint.classList.remove("ok", "miss");
+    const range = resolveAddedRange();
+    if (!range) {
+      elAddedHint.textContent =
+        "One date = that day. Both dates = the range. From / Until open that side. Nodes without an added date stay hidden.";
+      return;
+    }
+    const label = addedRangeLabel(range);
+    const total = state.matchAdded ?? 0;
+    const shown = state.nodes.length;
+    if (total === 0) {
+      elAddedHint.classList.add("miss");
+      elAddedHint.textContent = `No memories were added ${label}.`;
+      return;
+    }
+    elAddedHint.classList.add("ok");
+    elAddedHint.textContent =
+      shown === total
+        ? `${total} memor${total === 1 ? "y" : "ies"} added ${label}.`
+        : `${shown} shown of ${total} added ${label}.`;
+  }
+
   function filteredGraph() {
     if (!state.raw?.nodes?.length) return { nodes: [], links: [] };
     const qA = state.query.trim().toLowerCase();
     const qB = state.queryB.trim().toLowerCase();
     const qDate = state.queryDate.trim();
+    const addedRange = resolveAddedRange();
     const rawLinks = state.raw.links || [];
 
     state.matchA = new Set();
     state.matchB = new Set();
     state.matchDate = new Set();
+    state.matchAdded = 0;
     state.bridge = null;
     state.pathCore = null;
+    state.activityNear = null;
 
     const mapNode = (n) => ({
       id: n.id,
@@ -604,6 +896,8 @@
       schemaType: n.schemaType ?? null,
       searchText: n.searchText || "",
       degree: n.degree || 0,
+      updatedAt: n.updatedAt ?? null,
+      addedAt: n.addedAt || null,
     });
 
     const typed = (state.raw.nodes || [])
@@ -627,18 +921,80 @@
 
     const applyDateLens = (nodeList, allForExpand) => {
       if (!qDate) return nodeList;
-      const dateIds = matchDateNodeIds(state.raw.nodes, qDate);
+      const dateIds = matchDateNodeIds(nodeList, qDate);
       state.matchDate = dateIds;
       if (!dateIds.size) return [];
-      const keep = expandNeighborhood(allForExpand || typed, linksAmong(typed), dateIds, 2);
+      if (addedRange) return nodeList.filter((n) => dateIds.has(n.id));
+      const keep = new Set(dateIds);
+      const expanded = expandNeighborhood(allForExpand || nodeList, linksAmong(nodeList), dateIds, 1);
+      for (const n of nodeList) {
+        if (expanded.has(n.id) && (dateIds.has(n.id) || n.type === "Entity")) keep.add(n.id);
+      }
       return nodeList.filter((n) => keep.has(n.id));
     };
 
+    const applyAddedLens = (nodeList) => {
+      if (!addedRange) return nodeList;
+      state.matchAdded = (state.raw.nodes || []).filter((n) => nodeAddedInRange(n, addedRange)).length;
+      return nodeList.filter((n) => nodeAddedInRange(n, addedRange));
+    };
+
+    const pool = applyAddedLens(typed);
+
+    if (state.activityFocus?.targetId) {
+      const targetId = state.activityFocus.targetId;
+      const fromId = state.activityFocus.fromId;
+      const links = linksAmong(pool);
+      const keep = expandNeighborhood(pool, links, new Set([targetId]), 1);
+      const pathNodes = new Set([targetId]);
+      const pathLinks = new Set();
+      if (fromId && fromId !== targetId) {
+        const byId = new Map(pool.map((n) => [n.id, n]));
+        const queue = [fromId];
+        const prev = new Map();
+        const seen = new Set([fromId]);
+        while (queue.length) {
+          const cur = queue.shift();
+          if (cur === targetId) break;
+          for (const link of links) {
+            const s = link.source;
+            const t = link.target;
+            const next = s === cur ? t : t === cur ? s : null;
+            if (!next || seen.has(next) || !byId.has(next)) continue;
+            seen.add(next);
+            prev.set(next, { id: cur, key: link.key });
+            queue.push(next);
+          }
+        }
+        let cur = targetId;
+        while (prev.has(cur)) {
+          const step = prev.get(cur);
+          pathNodes.add(cur);
+          pathLinks.add(step.key);
+          pathNodes.add(step.id);
+          cur = step.id;
+        }
+        pathNodes.add(fromId);
+        for (const id of pathNodes) keep.add(id);
+      }
+      state.pathCore = pathNodes;
+      state.matchA = new Set([targetId]);
+      state.activityNear = keep;
+      return {
+        nodes: pool,
+        links: linksAmong(pool),
+        highlight: keep,
+        pathLinks,
+        pathMode: false,
+        viaAssertions: new Set(),
+      };
+    }
+
     if (state.egoId) {
-      const keep = expandNeighborhood(typed, linksAmong(typed), new Set([state.egoId]), 2);
+      const keep = expandNeighborhood(pool, linksAmong(pool), new Set([state.egoId]), 2);
       state.matchA = new Set([state.egoId]);
       state.pathCore = new Set([state.egoId]);
-      let nodes = typed.filter((n) => keep.has(n.id));
+      let nodes = pool.filter((n) => keep.has(n.id));
       nodes = applyDateLens(nodes);
       const ids = new Set(nodes.map((n) => n.id));
       return {
@@ -651,17 +1007,17 @@
     }
 
     if (qA && qB) {
-      const matchATyped = matchNodeIds(typed, qA);
-      const matchBTyped = matchNodeIds(typed, qB);
+      const matchATyped = matchNodeIds(pool, qA);
+      const matchBTyped = matchNodeIds(pool, qB);
       state.matchA = matchATyped.size
         ? matchATyped
-        : matchNodeIds(state.raw.nodes.map(mapNode), qA);
+        : matchNodeIds(pool, qA);
       state.matchB = matchBTyped.size
         ? matchBTyped
-        : matchNodeIds(state.raw.nodes.map(mapNode), qB);
+        : matchNodeIds(pool, qB);
 
       const entityLinks = projectEntityLinks(
-        state.raw.nodes.map(mapNode),
+        pool,
         rawLinks.map((l) => ({
           source: linkEndId(l.source),
           target: linkEndId(l.target),
@@ -685,8 +1041,7 @@
       ]);
       state.pathCore = pathCore;
 
-      // Keep the nebula visible; dim everything outside the path
-      let nodes = applyDateLens(typed);
+      let nodes = applyDateLens(pool);
       const highlight = pathCore;
       return {
         nodes,
@@ -699,12 +1054,15 @@
     }
 
     if (qA || qB) {
-      state.matchA = qA ? matchNodeIds(typed, qA) : new Set();
-      state.matchB = qB ? matchNodeIds(typed, qB) : new Set();
+      state.matchA = qA ? matchNodeIds(pool, qA) : new Set();
+      state.matchB = qB ? matchNodeIds(pool, qB) : new Set();
       const seeds = new Set([...state.matchA, ...state.matchB]);
       state.pathCore = seeds;
-      const expanded = expandNeighborhood(typed, linksAmong(typed), seeds, 1);
-      let nodes = typed.filter((n) => expanded.has(n.id));
+      let nodes = pool.filter((n) => seeds.has(n.id));
+      if (!addedRange) {
+        const expanded = expandNeighborhood(pool, linksAmong(pool), seeds, 1);
+        nodes = pool.filter((n) => expanded.has(n.id));
+      }
       nodes = applyDateLens(nodes);
       return {
         nodes,
@@ -716,7 +1074,7 @@
     }
 
     if (qDate) {
-      let nodes = applyDateLens(typed);
+      let nodes = applyDateLens(pool);
       const ids = new Set(nodes.map((n) => n.id));
       state.pathCore = state.matchDate;
       return {
@@ -728,9 +1086,10 @@
       };
     }
 
+    const nodes = pool;
     return {
-      nodes: typed,
-      links: linksAmong(typed),
+      nodes,
+      links: linksAmong(nodes),
       highlight: null,
       pathLinks: null,
       pathMode: false,
@@ -746,10 +1105,17 @@
       if (state.embedRevealGroups) return typeColor(displayType(node));
       return "#c4a35a";
     }
+    if (state.activityFocus) {
+      if (node.id === state.activityFocus.targetId) return "#d946ef";
+      if (state.pathCore?.has(node.id)) return "#a855f7";
+      if (highlight?.has(node.id)) return "#8b6cc4";
+      return fadeColor(colorForNode(node), 0.5);
+    }
     if (state.matchA.has(node.id) && state.matchB.has(node.id)) return ACCENT_A;
     if (state.matchA.has(node.id)) return ACCENT_A;
     if (state.matchB.has(node.id)) return ACCENT_B;
     if (state.matchDate.has(node.id)) return ACCENT_A;
+    if (state.blinkOn && state.activityFocus?.targetId === node.id) return "#fff4d6";
     if (state.focusId === node.id) return "#fff4d6";
     if (pathMode) {
       if (state.pathCore?.has(node.id) || highlight?.has(node.id)) return PATH_CORE;
@@ -761,6 +1127,13 @@
 
   function linkVisualColor(link, pathLinks, highlight, pathMode) {
     const key = link.key || linkKey(linkEndId(link.source), linkEndId(link.target), link.predicate);
+    if (state.activityFocus) {
+      if (pathLinks && pathLinks.has(key)) return "#c084fc";
+      const s = linkEndId(link.source);
+      const t = linkEndId(link.target);
+      if (highlight?.has(s) && highlight?.has(t)) return "#c084fc";
+      return fadeColor(LINK_BASE, 0.5);
+    }
     if (pathLinks && pathLinks.has(key)) return LINK_HOT;
     if (link.__highway) return LINK_HIGHWAY;
     if (pathMode) {
@@ -812,14 +1185,18 @@
     return links;
   }
 
+  function publicGraphVisible() {
+    return !isPublicEmbed || document.body.classList.contains("view-graph");
+  }
+
   function ensureGraph() {
     if (state.graph) return state.graph;
-    if (typeof ForceGraph3D !== "function") {
+    if (!elStage || typeof ForceGraph3D !== "function") {
       throw new Error("ForceGraph3D failed to load");
     }
 
     const Graph = ForceGraph3D({ controlType: "orbit" })(elStage)
-      .backgroundColor("#030201")
+      .backgroundColor(new URLSearchParams(location.search).get("embed") === "1" ? "#05080f" : "#030201")
       .showNavInfo(false)
       .cooldownTicks(160)
       .d3AlphaDecay(0.022)
@@ -837,7 +1214,7 @@
       .linkWidth((l) => (l.__hot ? 2.6 : l.__highway ? 0.7 : 0.18))
       .linkOpacity(0.92)
       .linkDirectionalParticles((l) =>
-        l.__hot ? 7 : l.__highway ? 4 : l.__spark ? 1 : 0,
+        sidebarEmbed ? 0 : l.__hot ? 7 : l.__highway ? 4 : l.__spark ? 1 : 0,
       )
       .linkDirectionalParticleWidth((l) => (l.__hot ? 2.4 : l.__highway ? 1.6 : 0.8))
       .linkDirectionalParticleSpeed((l) => (l.__highway || l.__hot ? 0.0065 : 0.004))
@@ -855,10 +1232,25 @@
         closeDetail();
         state.focusId = null;
         paintGraph();
+      })
+      .onEngineStop(() => {
+        if (!refitWhenSettled) return;
+        refitWhenSettled = false;
+        const nodes = graphNodes();
+        if (state.activityFocus?.targetId) {
+          aimCamera(highlightedNodes(nodes), {
+            lookAt: liveNode(state.activityFocus.targetId),
+            margin: 1.25,
+            ms: 450,
+            settled: true,
+          });
+          return;
+        }
+        aimCamera(nodes, { margin: sidebarEmbed ? 1 / 1.3 : 1.12, ms: 500, settled: true });
       });
 
     wireOrbitPan(Graph);
-    tryEnableBloom(Graph);
+    if (!sidebarEmbed) tryEnableBloom(Graph);
     state.graph = Graph;
     wireGraphForces(Graph);
     return Graph;
@@ -986,8 +1378,74 @@
     }
   }
 
+  function parseLinkColor(color) {
+    const text = String(color || "");
+    const rgba = text.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?/i);
+    if (rgba) {
+      const hex = (Number(rgba[1]) << 16) | (Number(rgba[2]) << 8) | Number(rgba[3]);
+      return { hex, opacity: rgba[4] == null ? 1 : Number(rgba[4]) };
+    }
+    const hex = text.match(/^#([0-9a-f]{6})$/i);
+    if (hex) return { hex: Number.parseInt(hex[1], 16), opacity: 1 };
+    return { hex: 0xc49646, opacity: 0.55 };
+  }
+
+  function sphereLinkObject() {
+    const geom = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]);
+    const mat = new THREE.LineBasicMaterial({
+      color: 0xc49646,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    const line = new THREE.Line(geom, mat);
+    line.frustumCulled = false;
+    return line;
+  }
+
+  function updateSphereLink(obj, coords, link) {
+    const start = coords.start;
+    const end = coords.end;
+    const source = typeof link.source === "object" ? link.source : null;
+    const target = typeof link.target === "object" ? link.target : null;
+    const color = String(link.__color || "");
+    const key = [
+      start.x.toFixed(2),
+      start.y.toFixed(2),
+      start.z.toFixed(2),
+      end.x.toFixed(2),
+      end.y.toFixed(2),
+      end.z.toFixed(2),
+      source?.__shell ?? "",
+      target?.__shell ?? "",
+      color,
+      link.__hot ? "1" : "0",
+    ].join("|");
+    if (obj.userData.sphereKey === key) return true;
+    obj.userData.sphereKey = key;
+    const points = AlfredSphereLayout.linkPath(
+      { x: start.x, y: start.y, z: start.z },
+      { x: end.x, y: end.y, z: end.z },
+      source?.__shell ?? null,
+      target?.__shell ?? null,
+    );
+    const geom = new THREE.BufferGeometry().setFromPoints(
+      points.map((point) => new THREE.Vector3(point.x, point.y, point.z)),
+    );
+    geom.computeBoundingSphere();
+    obj.geometry?.dispose?.();
+    obj.geometry = geom;
+    const parsed = parseLinkColor(color);
+    obj.material.color.setHex(parsed.hex);
+    obj.material.opacity = link.__hot ? parsed.opacity : Math.max(parsed.opacity, 0.5);
+    obj.material.transparent = obj.material.opacity < 1;
+    obj.position.set(0, 0, 0);
+    return true;
+  }
+
   function paintGraph(opts = {}) {
     const { forceCamera = false } = opts;
+    if (!publicGraphVisible()) return;
     const filtered = filteredGraph();
     updateBridgeHint();
     updateDateHint();
@@ -1031,6 +1489,10 @@
 
     const prevById = new Map((state.nodes || []).map((n) => [n.id, n]));
     const embedPos = state.layoutMode === "embedding" ? state.embeddingPositions : null;
+    const sphereLayout =
+      !embedPos && globalThis.AlfredSphereLayout
+        ? AlfredSphereLayout.layoutMemorySpheres(filtered.nodes, filtered.links)
+        : null;
     const nodes = filtered.nodes.map((n) => {
       const onPath = !!(state.pathCore?.has(n.id) || highlight?.has(n.id));
       const prev = prevById.get(n.id);
@@ -1063,6 +1525,19 @@
           next.fy = next.y;
           next.fz = next.z;
         }
+      } else if (sphereLayout?.positions[n.id]) {
+        const spot = sphereLayout.positions[n.id];
+        next.x = spot.x;
+        next.y = spot.y;
+        next.z = spot.z;
+        next.fx = spot.x;
+        next.fy = spot.y;
+        next.fz = spot.z;
+        next.vx = 0;
+        next.vy = 0;
+        next.vz = 0;
+        next.__shell = spot.shell;
+        next.__radius = spot.radius;
       } else {
         next.fx = undefined;
         next.fy = undefined;
@@ -1104,14 +1579,15 @@
             };
             linkObj.__color = hot
               ? LINK_HOT
-              : pathMode
-                ? LINK_DIM
-                : linkVisualColor(linkObj, pathLinks, highlight, pathMode);
+              : linkVisualColor(linkObj, pathLinks, highlight, pathMode);
             return linkObj;
           });
 
+    if (recolorLiveGraph(nodes, links)) return;
     state.nodes = nodes;
     state.links = links;
+    syncAddedModes();
+    updateAddedHint();
 
     const Graph = ensureGraph();
     applyLayoutEngine(state.layoutMode);
@@ -1121,12 +1597,25 @@
       Graph.linkVisibility(true);
       Graph.linkWidth((l) => l.__width || 0.4);
       Graph.linkDirectionalParticles(0);
+      Graph.linkThreeObject(() => false);
+      Graph.linkPositionUpdate(() => false);
     } else {
       Graph.numDimensions?.(3);
       Graph.linkWidth((l) => (l.__hot ? 2.6 : l.__highway ? 0.7 : 0.18));
-      Graph.linkDirectionalParticles((l) =>
-        l.__hot ? 7 : l.__highway ? 4 : l.__spark ? 1 : 0,
-      );
+      if (sphereLayout) {
+        Graph.cooldownTicks(1);
+        Graph.enableNodeDrag?.(false);
+        Graph.linkThreeObject(() => sphereLinkObject());
+        Graph.linkThreeObjectExtend(false);
+        Graph.linkPositionUpdate((obj, coords, link) => updateSphereLink(obj, coords, link));
+        Graph.linkDirectionalParticles(0);
+      } else {
+        Graph.linkThreeObject(() => false);
+        Graph.linkPositionUpdate(() => false);
+        Graph.linkDirectionalParticles((l) =>
+          sidebarEmbed ? 0 : l.__hot ? 7 : l.__highway ? 4 : l.__spark ? 1 : 0,
+        );
+      }
     }
     Graph.nodeVal((n) => Math.max(0.8, Math.sqrt(n.degree || 1) * (n.__valBoost || 1)));
     // Larger / more opaque spheres so type hue reads through density
@@ -1143,22 +1632,19 @@
     Graph.nodeColor((n) => n.__color || colorForNode(n));
     Graph.linkColor((l) => l.__color || LINK_BASE);
     Graph.graphData({ nodes, links });
+    if (isPublicEmbed && elStats) {
+      elStats.textContent = `${nodes.length} memor${nodes.length === 1 ? "y" : "ies"} · ${links.length} links`;
+    }
 
     if (state.layoutMode === "embedding" && state.embedDims === 2 && nodes.length) {
-      window.setTimeout(() => {
-        try {
-          state.graph?.cameraPosition({ x: 0, y: 0, z: 720 }, { x: 0, y: 0, z: 0 }, 700);
-        } catch {
-          /* ignore */
-        }
-      }, 60);
+      window.setTimeout(() => aimCamera(nodes, { margin: 1.15, ms: 700 }), 60);
     }
 
     setEmpty(
       nodes.length === 0,
       state.raw?.nodes?.length ? "Nothing matches filters" : "No memory graph yet",
       state.raw?.nodes?.length
-        ? "Try enabling more types or clearing From/To/Date search."
+        ? "Try enabling more types or clearing From/To/Date/Added search."
         : undefined,
     );
 
@@ -1167,6 +1653,9 @@
       state.query.trim(),
       state.queryB.trim(),
       state.queryDate.trim(),
+      state.queryAddedFrom.trim(),
+      state.queryAddedTo.trim(),
+      state.addedMode,
       state.egoId || "",
       pathMode ? "path" : "full",
       [...(state.pathCore || [])].slice(0, 8).join(","),
@@ -1183,7 +1672,7 @@
           (pathMode && state.pathCore?.size)));
     state.cameraKey = cameraKey;
 
-    if (shouldFly) {
+    if (shouldFly && !state.activityFocus) {
       const focusId =
         (state.focusId && state.pathCore?.has(state.focusId) ? state.focusId : null) ||
         [...state.matchA][0] ||
@@ -1193,13 +1682,22 @@
         [...(state.pathCore || [])][0];
       // Prefer live coords after graphData merge
       requestAnimationFrame(() => flyToNode(focusId, { dist: 260, ms: 900 }));
-    } else if (!state.cameraPrimed && nodes.length) {
+    } else if (!state.cameraPrimed && nodes.length && !state.activityFocus) {
       state.cameraPrimed = true;
-      const delay = state.layoutMode === "embedding" ? 120 : 1400;
+      const delay = state.layoutMode === "embedding" || sphereLayout ? 80 : 1400;
       window.setTimeout(() => {
-        if (!state.graph || state.query || state.queryB || state.queryDate || state.egoId) return;
+        if (
+          !state.graph ||
+          state.query ||
+          state.queryB ||
+          state.queryDate ||
+          state.queryAddedFrom ||
+          state.queryAddedTo ||
+          state.egoId
+        )
+          return;
         try {
-          state.graph.zoomToFit(state.layoutMode === "embedding" ? 900 : 1400, 110);
+          fitGraphToBox();
         } catch {
           state.graph.cameraPosition({ x: 140, y: 980, z: 720 }, { x: 0, y: 0, z: 0 }, 1400);
         }
@@ -1358,7 +1856,71 @@
     render({ forceCamera: true });
   }
 
+  function toggleEgo(id) {
+    if (state.egoId === id) state.egoId = null;
+    else state.egoId = id;
+    render({ forceCamera: true });
+    selectNode(id);
+  }
+
+  function publicEgoButton(id) {
+    return `<div class="detail-actions">
+      <button type="button" id="btn-ego">${
+        state.egoId === id ? "Show full graph" : "Show connections"
+      }</button>
+    </div>`;
+  }
+
+  function selectPublicNode(id) {
+    state.focusId = id;
+    paintGraph({ forceCamera: false });
+    if (typeof window.AlfredPublicCollection?.onGraphNodeClick === "function") {
+      if (window.AlfredPublicCollection.onGraphNodeClick(id)) return;
+    }
+    const node = (state.raw?.nodes || []).find((n) => n.id === id);
+    if (!node || !elDetail || !elDetailBody) return;
+    elDetail.classList.add("open");
+    const neighbors = [];
+    for (const l of state.raw?.links || []) {
+      const s = linkEndId(l.source);
+      const t = linkEndId(l.target);
+      if (s === id) {
+        const n = state.raw.nodes.find((x) => x.id === t);
+        if (n) neighbors.push({ predicate: l.predicate, direction: "out", node: n });
+      } else if (t === id) {
+        const n = state.raw.nodes.find((x) => x.id === s);
+        if (n) neighbors.push({ predicate: l.predicate, direction: "in", node: n });
+      }
+    }
+    elDetailBody.innerHTML = [
+      `<div class="meta">${escapeHtml(displayType(node))}</div>`,
+      `<h2>${escapeHtml(node.label)}</h2>`,
+      publicEgoButton(id),
+      node.text ? `<p class="body">${escapeHtml(node.text)}</p>` : "",
+      neighbors.length ? `<h3 class="meta" style="margin:1rem 0 0">Connections (${neighbors.length})</h3>` : "",
+      neighbors.length
+        ? `<ul class="neighbors">${neighbors
+            .slice(0, 40)
+            .map(
+              (n) =>
+                `<li data-id="${escapeHtml(n.node.id)}"><span class="pred">${
+                  n.direction === "out" ? "→" : "←"
+                } ${escapeHtml(n.predicate)}</span><span>${escapeHtml(n.node.label)}</span></li>`,
+            )
+            .join("")}</ul>`
+        : "",
+    ].join("");
+    elDetailBody.querySelectorAll(".neighbors li").forEach((li) => {
+      li.addEventListener("click", () => selectNode(li.getAttribute("data-id")));
+    });
+    document.getElementById("btn-ego")?.addEventListener("click", () => toggleEgo(id));
+  }
+
   async function selectNode(id) {
+    if (isPublicEmbed) {
+      selectPublicNode(id);
+      return;
+    }
     state.focusId = id;
     // Update highlights/labels only — do not fly the camera on click
     paintGraph({ forceCamera: false });
@@ -1395,8 +1957,13 @@
       const isSelf = !!(data.revision?.alfred && data.revision.alfred.isSelf);
 
       const file = data.file || data.image;
+      const audioNote = parseAudioNote(data);
+      const noteMedia = audioNote ? renderNoteMedia(audioNote) : "";
       const filePreview = file?.url
-        ? file.kind === "audio" || String(file.mimeType || "").startsWith("audio/")
+        ? file.kind === "video" || String(file.mimeType || "").startsWith("video/")
+          ? `<figure class="detail-file"><video controls src="${escapeHtml(apiUrl(file.url))}"></video></figure>
+             <a class="detail-file-open" href="${escapeHtml(apiUrl(file.url))}" target="_blank" rel="noreferrer">Open original · ${escapeHtml(file.filename || name)}</a>`
+          : file.kind === "audio" || String(file.mimeType || "").startsWith("audio/")
           ? `<figure class="detail-file"><audio controls src="${escapeHtml(apiUrl(file.url))}"></audio></figure>
              <a class="detail-file-open" href="${escapeHtml(apiUrl(file.url))}" target="_blank" rel="noreferrer">Open original · ${escapeHtml(file.filename || name)}</a>`
           : file.kind === "image" || String(file.mimeType || "").startsWith("image/")
@@ -1410,6 +1977,7 @@
         }</div>`,
         `<h2 id="detail-title">${escapeHtml(name)}</h2>`,
         filePreview,
+        noteMedia,
         `<div class="meta">${escapeHtml(data.index.id)}${
           data.index.schema_type ? `<br>${escapeHtml(data.index.schema_type)}` : ""
         }</div>`,
@@ -1760,7 +2328,7 @@
 
   function closeDetail() {
     closeDetailOverlay();
-    elDetail.classList.remove("open");
+    elDetail?.classList.remove("open");
   }
 
   function showJobProgress(title) {
@@ -1852,6 +2420,20 @@
     return result || {};
   }
 
+  async function pollAnalyzeEdges(jobId, onProgress) {
+    const deadline = Date.now() + 20 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const res = await fetch(apiUrl(`/memory/graph/analyze-edges/${jobId}`));
+      const job = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(job.message || job.error || "Analyze failed");
+      if (job.progress) onProgress(job.progress);
+      if (job.status === "done") return job.result || {};
+      if (job.status === "error") throw new Error(job.error || "Analyze failed");
+    }
+    throw new Error("Analyze is still running after 20 minutes. Check the desktop log.");
+  }
+
   async function load(includeArtifacts, forceRebuild) {
     elStats.textContent = forceRebuild ? "Rebuilding index…" : "Loading…";
     const params = new URLSearchParams();
@@ -1880,6 +2462,11 @@
     state.cameraKey = "";
     state.cameraPrimed = false;
     render({ forceCamera: false });
+    if (pendingFocusLabel) {
+      const queued = pendingFocusLabel;
+      pendingFocusLabel = "";
+      focusMemoryLabel(queued);
+    }
   }
 
   // Filters
@@ -1894,6 +2481,11 @@
       state.types.add(t);
       btn.classList.add("on");
     }
+    refreshAfterTypeFilter();
+  });
+
+  function refreshAfterTypeFilter() {
+    if (isPublicEmbed && !publicGraphVisible()) return;
     if (state.layoutMode === "embedding") {
       loadSemanticMap()
         .then(() => render({ forceCamera: true }))
@@ -1903,6 +2495,26 @@
     } else {
       render();
     }
+  }
+
+  document.getElementById("obs-filters")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-obs]");
+    if (!btn) return;
+    const kind = btn.getAttribute("data-obs");
+    if (!kind) return;
+    if (!state.types.has("Observation")) {
+      state.types.add("Observation");
+      document.querySelector('#filters button[data-type="Observation"]')?.classList.add("on");
+      state.observationKinds.add(kind);
+      btn.classList.add("on");
+    } else if (state.observationKinds.has(kind)) {
+      state.observationKinds.delete(kind);
+      btn.classList.remove("on");
+    } else {
+      state.observationKinds.add(kind);
+      btn.classList.add("on");
+    }
+    refreshAfterTypeFilter();
   });
 
   document.getElementById("layout-mode")?.addEventListener("click", (e) => {
@@ -1913,6 +2525,9 @@
     });
   });
   syncLayoutModeUi();
+  document.querySelectorAll("#obs-filters button").forEach((btn) => {
+    btn.classList.toggle("on", state.observationKinds.has(btn.getAttribute("data-obs")));
+  });
 
   async function reloadSemanticMapAndPaint() {
     if (state.layoutMode !== "embedding") return;
@@ -1975,13 +2590,27 @@
     state.query = elQ.value || "";
     state.queryB = elQ2.value || "";
     state.queryDate = elQDate?.value || "";
+    state.queryAddedFrom = elQAddedFrom?.value || "";
+    state.queryAddedTo = elQAddedTo?.value || "";
     state.egoId = null;
+    syncAddedModes();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => render({ forceCamera: true }), 180);
   }
   elQ?.addEventListener("input", onSearchInput);
   elQ2?.addEventListener("input", onSearchInput);
   elQDate?.addEventListener("input", onSearchInput);
+  elQAddedFrom?.addEventListener("input", onSearchInput);
+  elQAddedFrom?.addEventListener("change", onSearchInput);
+  elQAddedTo?.addEventListener("input", onSearchInput);
+  elQAddedTo?.addEventListener("change", onSearchInput);
+  elAddedModes?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-added-mode]");
+    if (!btn) return;
+    state.addedMode = btn.getAttribute("data-added-mode") || "day";
+    syncAddedModes();
+    render({ forceCamera: true });
+  });
 
   document.getElementById("btn-reload")?.addEventListener("click", () => {
     load(state.types.has("Artifact"), false).catch((err) => {
@@ -2049,10 +2678,96 @@
       if (btn) btn.disabled = false;
     }
   });
+  document.getElementById("btn-analyze-edges")?.addEventListener("click", async () => {
+    const nodeIds = (state.nodes || []).map((n) => n.id).filter(Boolean);
+    if (nodeIds.length < 2) {
+      elStats.textContent = "Search or filter until at least two memories are visible.";
+      return;
+    }
+    if (nodeIds.length > 80) {
+      elStats.textContent = `This view has ${nodeIds.length} nodes. Narrow the search to 80 or fewer, then analyze.`;
+      return;
+    }
+    const ok = window.confirm(
+      `Analyze the ${nodeIds.length} memories currently on screen?\n\n` +
+        "Alfred will add missing edges and the records those memories imply: the event itself, its location, organizations, people, observations, and artifacts.\n\n" +
+        "Uses OPENAI_API_KEY. Only the visible nodes are considered.",
+    );
+    if (!ok) return;
+    const btn = document.getElementById("btn-analyze-edges");
+    if (btn) btn.disabled = true;
+    elStats.textContent = "Analyzing visible memories…";
+    showJobProgress("Analyze and Create Edges");
+    try {
+      const added = typeof resolveAddedRange === "function" ? resolveAddedRange() : null;
+      const res = await fetch(apiUrl("/memory/graph/analyze-edges"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          nodeIds,
+          view: {
+            from: (state.query || "").trim(),
+            to: (state.queryB || "").trim(),
+            date: (state.queryDate || "").trim(),
+            added: addedRangeLabel(added),
+          },
+        }),
+      });
+      const started = await res.json().catch(() => ({}));
+      if (!res.ok || !started.jobId) {
+        throw new Error(started.message || started.error || "Analyze failed");
+      }
+      const data = await pollAnalyzeEdges(started.jobId, setJobProgress);
+      setJobProgress({ label: "Reloading graph…", percent: 96, current: 1, total: 1 });
+      const created = data.created || [];
+      const enableType = (type) => {
+        state.types.add(type);
+        document.querySelector(`#filters button[data-type="${type}"]`)?.classList.add("on");
+      };
+      if (
+        (data.eventsCreated ?? 0) > 0 ||
+        (data.eventsReused ?? 0) > 0 ||
+        created.some((node) => node.kind === "event" || node.kind === "episode")
+      ) {
+        enableType("Episode");
+      }
+      if ((data.linksCreated ?? 0) > 0 || (data.membersLinked ?? 0) > 0) enableType("Assertion");
+      if (created.some((node) => node.kind === "organization")) enableType("Organization");
+      if (created.some((node) => node.kind === "person" || node.kind === "place")) enableType("Entity");
+      if (created.some((node) => node.kind === "observation")) enableType("Observation");
+      if (created.some((node) => node.kind === "artifact")) enableType("Artifact");
+      await load(state.types.has("Artifact"), false);
+      setJobProgress({ label: "Done", percent: 100, current: 1, total: 1 });
+      const names = created
+        .filter((node) => !node.reused)
+        .map((node) => node.name)
+        .filter(Boolean)
+        .slice(0, 8)
+        .join(", ");
+      elStats.textContent =
+        `Analyzed ${data.visible ?? nodeIds.length} · ` +
+        `${data.eventsCreated ?? 0} events · ` +
+        `${data.nodesCreated ?? 0} records · ` +
+        `${data.linksCreated ?? 0} links` +
+        (names ? ` (${names})` : "") +
+        ".";
+      hideJobProgress();
+    } catch (err) {
+      const message = err.message || String(err);
+      elStats.textContent = message;
+      failJobProgress(message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
   document.getElementById("btn-reset")?.addEventListener("click", () => {
     state.query = "";
     state.queryB = "";
     state.queryDate = "";
+    state.queryAddedFrom = "";
+    state.queryAddedTo = "";
+    state.addedMode = "day";
+    state.matchAdded = 0;
     state.egoId = null;
     state.focusId = null;
     state.pathCore = null;
@@ -2061,6 +2776,9 @@
     elQ.value = "";
     elQ2.value = "";
     if (elQDate) elQDate.value = "";
+    if (elQAddedFrom) elQAddedFrom.value = "";
+    if (elQAddedTo) elQAddedTo.value = "";
+    syncAddedModes();
     closeDetail();
     render();
     window.setTimeout(() => {
@@ -2111,15 +2829,245 @@
     }
   });
 
-  window.addEventListener("resize", () => {
-    if (state.graph) {
-      state.graph.width(window.innerWidth);
-      state.graph.height(window.innerHeight);
+  let lastFitSize = "";
+  function fitGraphToBox() {
+    if (!state.graph || !elStage) return;
+    const w = Math.max(1, elStage.clientWidth || window.innerWidth);
+    const h = Math.max(1, elStage.clientHeight || window.innerHeight);
+    const key = `${w}x${h}`;
+    if (key === lastFitSize) return;
+    lastFitSize = key;
+    state.graph.width(w);
+    state.graph.height(h);
+    const nodes = graphNodes();
+    if (state.activityFocus?.targetId) {
+      aimCamera(highlightedNodes(nodes), {
+        lookAt: liveNode(state.activityFocus.targetId),
+        margin: 1.25,
+        ms: 650,
+      });
+      return;
     }
+    aimCamera(nodes, {
+      margin: sidebarEmbed ? 1 / 1.3 : 1.12,
+      ms: state.layoutMode === "embedding" ? 900 : 700,
+      afterLayout: true,
+    });
+  }
+
+  window.addEventListener("resize", () => fitGraphToBox());
+
+  function ingestGraphData(data) {
+    const nodes = (data.nodes || []).map((n) => ({ ...n }));
+    const links = (data.links || []).map((l) => ({ ...l }));
+    const deg = new Map();
+    for (const l of links) {
+      const s = linkEndId(l.source);
+      const t = linkEndId(l.target);
+      if (s) deg.set(s, (deg.get(s) || 0) + 1);
+      if (t) deg.set(t, (deg.get(t) || 0) + 1);
+    }
+    for (const n of nodes) {
+      if (!n.degree) n.degree = deg.get(n.id) || 0;
+    }
+    state.raw = { ...data, nodes, links };
+    state.cameraKey = "";
+    state.cameraPrimed = false;
+  }
+
+  function resizePublicGraph() {
+    if (!state.graph || !elStage) return;
+    const w = elStage.clientWidth || window.innerWidth;
+    const h = elStage.clientHeight || window.innerHeight;
+    state.graph.width(w);
+    state.graph.height(h);
+  }
+
+  window.AlfredGraphBeta = {
+    setData(data) {
+      ingestGraphData(data);
+    },
+    show() {
+      if (!state.raw) return;
+      requestAnimationFrame(() => {
+        render({ forceCamera: !state.cameraPrimed });
+        resizePublicGraph();
+      });
+    },
+    resize: resizePublicGraph,
+    paint() {
+      if (!state.raw) return;
+      paintGraph({ forceCamera: false });
+    },
+    egoId() {
+      return state.egoId;
+    },
+    focus(label) {
+      focusMemoryLabel(label);
+    },
+    select(id) {
+      if (id) selectNode(id);
+    },
+    toggleConnections(id) {
+      if (!id) return state.egoId;
+      toggleEgo(id);
+      return state.egoId;
+    },
+  };
+
+  if (new URLSearchParams(location.search).get("embed") === "1") {
+    document.documentElement.classList.add("embed");
+  }
+
+  function selfNode() {
+    return (state.raw?.nodes || []).find((n) => /^(me|devon|self)$/i.test(String(n.label || "").trim())) || null;
+  }
+
+  function nodesAreLinked(a, b) {
+    return (state.raw?.links || []).some((l) => {
+      const s = linkEndId(l.source);
+      const t = linkEndId(l.target);
+      return (s === a && t === b) || (s === b && t === a);
+    });
+  }
+
+  function frameActivityFocus(attempt = 0) {
+    const focus = state.activityFocus;
+    const Graph = state.graph;
+    if (!focus || !Graph) return;
+    const target = liveNode(focus.targetId);
+    const from = focus.fromId ? liveNode(focus.fromId) : null;
+    if (!target || !Number.isFinite(target.x) || !Number.isFinite(target.y) || !Number.isFinite(target.z)) {
+      if (attempt < 25) window.setTimeout(() => frameActivityFocus(attempt + 1), 120);
+      return;
+    }
+    aimCamera(highlightedNodes(graphNodes()), { lookAt: target, margin: 1.25, ms: 650 });
+  }
+
+  function highlightedNodes(nodes) {
+    const target = liveNode(state.activityFocus?.targetId);
+    if (!target || !Number.isFinite(target.x)) return nodes;
+    const ids = state.activityNear;
+    const pool = (ids?.size ? nodes.filter((n) => ids.has(n.id)) : nodes).filter(
+      (n) => n && n.id !== target.id && Number.isFinite(n.x),
+    );
+    pool.sort(
+      (a, b) =>
+        Math.hypot(a.x - target.x, a.y - target.y, a.z - target.z) -
+        Math.hypot(b.x - target.x, b.y - target.y, b.z - target.z),
+    );
+    return [target, ...pool.slice(0, 8)];
+  }
+
+  /** Recolor the sim that's already on screen. Replacing graph data reheats the layout and the camera then aims at nodes that are still moving. */
+  function recolorLiveGraph(styledNodes, styledLinks) {
+    const Graph = state.graph;
+    const live = Graph?.graphData?.();
+    if (!live?.nodes?.length || live.nodes.length !== styledNodes.length) return false;
+    const byId = new Map(live.nodes.map((n) => [n.id, n]));
+    if (byId.size !== styledNodes.length) return false;
+    for (const n of styledNodes) if (!byId.has(n.id)) return false;
+    const byKey = new Map();
+    for (const l of live.links || []) {
+      const key = l.key || linkKey(linkEndId(l.source), linkEndId(l.target), l.predicate);
+      byKey.set(key, l);
+    }
+    for (const l of styledLinks) if (!byKey.has(l.key)) return false;
+    for (const n of styledNodes) {
+      const node = byId.get(n.id);
+      node.__color = n.__color;
+      node.__label = n.__label;
+      node.__path = n.__path;
+      node.__valBoost = n.__valBoost;
+    }
+    for (const l of styledLinks) {
+      const link = byKey.get(l.key);
+      link.__color = l.__color;
+      link.__hot = l.__hot;
+      link.__highway = l.__highway;
+      link.__spark = l.__spark;
+    }
+    state.nodes = live.nodes;
+    state.links = live.links;
+    Graph.refresh?.();
+    return true;
+  }
+
+  function clearActivityFocus() {
+    if (!state.activityFocus && !state.activityNear) return;
+    state.activityFocus = null;
+    state.activityNear = null;
+    state.pathCore = null;
+    state.cameraKey = "";
+    paintGraph({ forceCamera: false });
+    aimCamera(graphNodes(), { margin: sidebarEmbed ? 1 / 1.3 : 1.12, ms: 700 });
+  }
+
+  let pendingFocusLabel = "";
+
+  function focusMemoryLabel(label) {
+    const q = String(label || "").trim().toLowerCase();
+    if (!q) return;
+    if (!state.raw?.nodes?.length) {
+      pendingFocusLabel = label;
+      return;
+    }
+    const skip = new Set([
+      "what", "you", "your", "remember", "about", "from", "that", "this", "have", "with",
+      "does", "know", "tell", "some", "info", "information", "memory", "stored", "the",
+      "and", "for", "was", "were", "are", "not", "but", "his", "her", "its", "their",
+      "who", "how", "when", "where", "which", "they", "them", "she", "him", "our",
+      "all", "any", "can", "did", "had", "has", "just", "like", "than", "then", "too",
+      "also", "into", "onto", "via", "per",
+    ]);
+    const words = q.split(/[^a-z0-9@.]+/).filter((word) => word.length > 2 && !skip.has(word));
+    let target = null;
+    let best = 0;
+    for (const n of state.raw.nodes) {
+      const lab = String(n.label || "").trim().toLowerCase();
+      if (lab.length < 2) continue;
+      let score = 0;
+      if (lab === q) score = 10000 + lab.length;
+      else if (q.includes(lab)) score = 500 + lab.length;
+      else if (lab.includes(q) && q.length >= 4) score = 300 + q.length;
+      else {
+        const hits = words.filter((word) => lab === word || (word.length >= 4 && lab.includes(word)));
+        if (hits.length) score = 40 + hits.reduce((sum, word) => sum + word.length, 0);
+      }
+      if (score > best) {
+        best = score;
+        target = n;
+      }
+    }
+    if (!target || best < 40) return;
+    const self = selfNode();
+    const from = self && nodesAreLinked(self.id, target.id) ? self : state.lastLit;
+    state.activityFocus = {
+      targetId: target.id,
+      fromId: from && from.id !== target.id ? from.id : null,
+    };
+    state.lastLit = target;
+    state.egoId = null;
+    state.cameraKey = "";
+    paintGraph({ forceCamera: false });
+    frameActivityFocus();
+  }
+
+  window.addEventListener("message", (event) => {
+    const data = event.data;
+    if (!data) return;
+    if (data.type === "alfred.memory-clear") {
+      clearActivityFocus();
+      return;
+    }
+    if (data.type !== "alfred.memory-focus") return;
+    focusMemoryLabel(data.label);
   });
 
-  load(false, false).catch((err) => {
-    elStats.textContent = err.message || String(err);
-    setEmpty(true, "Could not load graph", escapeHtml(err.message || String(err)));
-  });
+  if (!isPublicEmbed) {
+    load(false, false).catch((err) => {
+      elStats.textContent = err.message || String(err);
+      setEmpty(true, "Could not load graph", escapeHtml(err.message || String(err)));
+    });
+  }
 })();

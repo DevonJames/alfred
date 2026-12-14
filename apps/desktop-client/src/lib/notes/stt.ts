@@ -73,6 +73,8 @@ export async function transcribeAudioBuffer(opts: {
   mimeType: string;
 }): Promise<string> {
   const errors: string[] = [];
+  const { isLocalOnly } = await import("@alfred/core");
+  const localOnly = isLocalOnly();
   if (localSttUrl()) {
     try {
       const text = await transcribeLocal(opts.bytes, opts.filename, opts.mimeType);
@@ -80,6 +82,12 @@ export async function transcribeAudioBuffer(opts: {
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
+  }
+  if (localOnly) {
+    throw new Error(
+      errors[0] ||
+        "Local-only transcription needs VOICE_STT_URL pointing at a Whisper server. Live Talk on a Mac can use Apple Speech instead.",
+    );
   }
   try {
     const text = await transcribeOpenAi(opts.bytes, opts.filename, opts.mimeType, "gpt-4o-transcribe");

@@ -2,6 +2,8 @@ export interface DocsSource {
   id: string;
   path: string;
   label: string;
+  /** Project ids for files in this folder, including "all". */
+  projectIds?: string[];
 }
 
 export interface DocsSourcesFile {

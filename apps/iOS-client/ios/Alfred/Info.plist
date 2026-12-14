@@ -70,13 +70,15 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Allow $(PRODUCT_NAME) to access your location</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Alfred listens only while you're speaking to it, and sends what you say to your own Mac to answer. Nothing is recorded or stored on this phone.</string>
+	<string>Alfred uses the microphone for voice conversation, including while the phone is locked in continuous mode, and for live meeting notes. Audio is sent to your Mac — nothing is stored as a recording on this phone except the note you choose to save.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Alfred transcribes a live note on this phone so it can hear when you address him during a meeting. The recording itself is saved on your Mac.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>Allow $(PRODUCT_NAME) to access your device motion</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Allow $(PRODUCT_NAME) to save photos</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Attach photos for Alfred to remember, or bottle photos for your medicine schedule. They're sent to your Mac and stored there.</string>
+	<string>Attach photos to a note or memory, or photograph medicine bottles. They're sent to your Mac and stored there.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Allow $(PRODUCT_NAME) to access your reminders</string>
 	<key>NSRemindersUsageDescription</key>

@@ -11,6 +11,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Audio } from "expo-av";
 import { Image } from "expo-image";
+import { useVideoPlayer, VideoView } from "expo-video";
 import { Link, Stack, router, useLocalSearchParams } from "expo-router";
 import { ChevronLeft, FileText, MessageSquare, Pause, Pencil, Play, Trash2 } from "lucide-react-native";
 import { useEffect, useState } from "react";
@@ -385,6 +386,23 @@ function isAudioArtifact(artifact: ArtifactRef): boolean {
   return artifact.mimeType.startsWith("audio/");
 }
 
+function isVideoArtifact(artifact: ArtifactRef): boolean {
+  return artifact.mimeType.startsWith("video/");
+}
+
+function MemoryVideoCard({ artifact }: { artifact: ArtifactRef }) {
+  const uri = artifact.available ? assetUrl(artifact.url) : null;
+  const player = useVideoPlayer(
+    uri ? { uri, headers: assetHeaders() } : null,
+    (instance) => {
+      instance.loop = false;
+    },
+  );
+  return (
+    <VideoView player={player} style={styles.artifactVideo} nativeControls contentFit="contain" />
+  );
+}
+
 function MemoryArtifactCard({ artifact }: { artifact: ArtifactRef }) {
   const [sound, setSound] = useState<Audio.Sound | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -433,6 +451,8 @@ function MemoryArtifactCard({ artifact }: { artifact: ArtifactRef }) {
           contentFit="cover"
           transition={200}
         />
+      ) : isVideoArtifact(artifact) && artifact.available ? (
+        <MemoryVideoCard artifact={artifact} />
       ) : isAudioArtifact(artifact) && artifact.available ? (
         <Pressable onPress={togglePlayback} style={styles.play} testID={`artifact-play-${artifact.id}`}>
           {playing ? <Pause color={BONE} size={16} /> : <Play color={BONE} size={16} />}
@@ -582,6 +602,11 @@ const styles = StyleSheet.create({
   struck: {
     color: FAINT,
     textDecorationLine: "line-through",
+  },
+  artifactVideo: {
+    width: "100%",
+    height: 200,
+    backgroundColor: "#111317",
   },
   artifactImage: {
     width: "100%",

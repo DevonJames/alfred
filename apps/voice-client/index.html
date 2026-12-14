@@ -12,9 +12,21 @@
     />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
-  <body data-layout="voice">
+  <body data-layout="voice" data-appearance="dark-tech">
     <div class="grid-bg" aria-hidden="true"></div>
     <div class="vignette" aria-hidden="true"></div>
+
+    <aside id="advanced-side" class="advanced-side">
+      <div id="advanced-controls" class="advanced-controls"></div>
+      <section class="activity-box">
+        <h2>Now</h2>
+        <ol id="activity-feed"></ol>
+      </section>
+      <section class="graph-box">
+        <h2>Memory</h2>
+        <iframe id="memory-graph-frame" title="Memory"></iframe>
+      </section>
+    </aside>
 
     <header class="top">
       <div class="brand">
@@ -27,7 +39,14 @@
         </button>
         <button id="new-chat" type="button" title="Start a new conversation">New</button>
         <button id="layout-toggle" type="button" aria-pressed="false">CHAT</button>
+        <button id="live-mode" type="button" aria-pressed="false" title="Listen until you say Hey Alfred">
+          LIVE
+        </button>
         <div class="link-state">
+          <span id="research-light" class="research-light" hidden>
+            <span class="research-dot"></span>
+            Researching
+          </span>
           <span id="link-dot" class="dot"></span>
           <span id="status">OFFLINE</span>
         </div>
@@ -43,9 +62,25 @@
     </aside>
 
     <div class="workspace">
+      <aside id="project-sidebar" class="project-sidebar" aria-label="Projects">
+        <div class="project-sidebar-head">
+          <h2>Projects</h2>
+          <button id="project-new-chat" type="button">New chat</button>
+        </div>
+        <div id="project-sidebar-list"></div>
+      </aside>
+      <div class="chat-main">
       <div id="thread" class="thread" aria-live="polite"></div>
 
       <section class="stage">
+        <div id="nvc-live" class="nvc-live" hidden>
+          <div class="nvc-live-meta">
+            <span>NVC // LIVE</span>
+            <span>Tap Help beside the turn you want an answer for</span>
+          </div>
+          <div id="nvc-live-list" class="nvc-live-list"></div>
+          <p id="nvc-live-partial" class="nvc-live-partial" hidden></p>
+        </div>
         <div id="user-panel" class="user-panel">
           <div class="user-meta">
             <span class="user-tag">YOU // MIC</span>
@@ -74,10 +109,53 @@
             ><span id="cursor" class="cursor" hidden></span>
           </p>
           <div id="briefing-panel" class="briefing-panel" hidden aria-live="polite"></div>
+          <div id="nvc-panel" class="nvc-panel" hidden aria-live="polite"></div>
         </div>
       </section>
 
+      <dialog id="nvc-dialog" class="nvc-dialog">
+        <form method="dialog" id="nvc-form" class="nvc-form">
+          <h2>NVC practice</h2>
+          <label>
+            Mode
+            <select id="nvc-mode" name="mode">
+              <option value="me-practice">Me practice (Alfred argues)</option>
+              <option value="coach-demo">Coach demo (I argue, Alfred models NVC)</option>
+              <option value="live">Live (real conversation, help on a turn)</option>
+            </select>
+          </label>
+          <label>
+            Heat
+            <select id="nvc-heat" name="heat">
+              <option value="mild" selected>Mild</option>
+              <option value="warm">Warm</option>
+              <option value="hot">Hot</option>
+            </select>
+          </label>
+          <label class="nvc-check">
+            <input id="nvc-beginner" name="beginner" type="checkbox" checked />
+            Beginner mode — cue OFNR sequence while I practice
+          </label>
+          <label>
+            Topic
+            <input id="nvc-topic" name="topic" type="text" placeholder="Leave blank — Alfred invents one" />
+          </label>
+          <div class="nvc-form-actions">
+            <button type="submit" value="cancel" class="nvc-cancel">Cancel</button>
+            <button type="submit" value="start" class="nvc-start">Start practice</button>
+          </div>
+        </form>
+      </dialog>
+
+      <div id="ingest-notice" class="ingest-notice" hidden>
+        <p id="ingest-notice-status"></p>
+        <div id="ingest-notice-result"></div>
+      </div>
+
       <form id="composer" class="composer" autocomplete="off">
+        <button id="attach" type="button" title="Add a file to memory">+</button>
+        <input id="attach-file" type="file" hidden accept=".pdf,.docx,.txt,.md,.markdown,.rtf,.json,.zip,.jpg,.jpeg,.png,.gif,.webp,.bmp,.tif,.tiff,.heic,.heif" />
+        <select id="chat-model" aria-label="Model"></select>
         <textarea
           id="composer-input"
           rows="1"
@@ -89,16 +167,24 @@
         </button>
         <button id="send" type="submit">SEND</button>
       </form>
+      </div>
     </div>
 
-    <footer class="bottom">
-      <div class="actions">
-        <button id="connect" type="button">Start</button>
+      <footer class="bottom">
+        <div class="actions">
+          <select id="memory-scope" aria-label="Memory scope" title="What this chat may search">
+            <option value="global">Global</option>
+            <option value="none">None</option>
+          </select>
+          <button id="connect" type="button">Start</button>
         <button id="shhh" type="button" disabled title="Stop Alfred speaking without ending the session">
           Shhh
         </button>
         <button id="mute" type="button" disabled title="Mute your microphone; conversation stays open">
           Mute
+        </button>
+        <button id="nvc-practice" type="button" disabled title="Start or end Nonviolent Communication practice">
+          NVC
         </button>
       </div>
       <p id="meta" class="meta"></p>

@@ -69,6 +69,20 @@ export async function addXSource(
   return next;
 }
 
+export async function setXSourceProjects(
+  profileId: string,
+  noteOrId: string,
+  projectIds: string[],
+): Promise<XSource | undefined> {
+  const sources = await loadXSources(profileId);
+  const q = noteOrId.trim().toLowerCase();
+  const found = sources.find((s) => s.id.toLowerCase() === q || s.note.toLowerCase() === q);
+  if (!found) return undefined;
+  found.projectIds = [...new Set(projectIds.map((id) => id.trim()).filter(Boolean))];
+  await saveXSources(profileId, sources);
+  return found;
+}
+
 export async function removeXSource(
   profileId: string,
   note: string,

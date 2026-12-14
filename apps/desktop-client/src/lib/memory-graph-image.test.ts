@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { emptyExtraction, ingestAudioNote, ingestDocument, ingestKnowledgeDocument, ingestPhoto, OipLocalMemoryProvider } from "@alfred/memory";
+import { attachAudioNoteVideo, emptyExtraction, ingestAudioNote, ingestDocument, ingestKnowledgeDocument, ingestPhoto, OipLocalMemoryProvider } from "@alfred/memory";
 import {
   readMemoryArtifactBytes,
   resolveMemoryFilePreview,
@@ -147,5 +147,50 @@ describe("memory graph image preview", () => {
     const fromEpisode = await resolveMemoryFilePreview(result.episodeId);
     expect(fromEpisode?.artifactId).toBe(fromArtifact?.artifactId);
     expect(fromEpisode?.kind).toBe("audio");
+  });
+
+  it("resolves a note video artifact from the video entity and the clip itself", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-graph-video-"));
+    dirs.push(root);
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+    process.env.ALFRED_PROFILE_ID = "profile.default";
+
+    const started = await ingestAudioNote({
+      filename: "walkthrough.m4a",
+      bytes: Buffer.from("fake-m4a-bytes"),
+      mimeType: "audio/mp4",
+      title: "Walkthrough",
+      transcript: "",
+      metadata: {
+        summary: "",
+        takeaways: [],
+        nextSteps: [],
+        openQuestions: [],
+        attendees: [],
+        template: "meeting",
+      },
+    });
+    const bytes = Buffer.from("fake-mov-bytes");
+    const video = await attachAudioNoteVideo({
+      episodeId: started.episodeId,
+      filename: "clip.mov",
+      bytes,
+      mimeType: "video/quicktime",
+      offsetSeconds: 12,
+      durationSeconds: 4,
+      audioFileOffsetSeconds: 12,
+    });
+
+    const fromArtifact = await resolveMemoryFilePreview(video.artifactId);
+    expect(fromArtifact?.kind).toBe("video");
+    expect(fromArtifact?.mimeType).toBe("video/quicktime");
+    expect(fromArtifact?.filename).toBe("clip.mov");
+    expect((await readMemoryArtifactBytes(video.artifactId))?.bytes.equals(bytes)).toBe(true);
+
+    expect(video.fileEntityId).toBeTruthy();
+    const fromEntity = await resolveMemoryFilePreview(video.fileEntityId!);
+    expect(fromEntity?.artifactId).toBe(fromArtifact?.artifactId);
+    expect(fromEntity?.kind).toBe("video");
   });
 });

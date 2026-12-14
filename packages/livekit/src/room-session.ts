@@ -65,6 +65,9 @@ export class LiveKitRoomSession {
   private inboundTasks = new Set<Promise<void>>();
   /** True only after intentional stop() — blocks reconnect. */
   private closed = false;
+  /** True after park() — disconnected on purpose until the next start(). */
+  private parked = true;
+  private parking: Promise<void> | null = null;
   /** True while start()/reconnectConnect() is in flight. */
   private connecting = false;
   private handlingDisconnect = false;
@@ -102,6 +105,8 @@ export class LiveKitRoomSession {
     if (this.closed) {
       throw new Error("LiveKitRoomSession was stopped");
     }
+    if (this.parking) await this.parking;
+    this.parked = false;
     if (this.room || this.connecting) return;
     this.startWatchdog();
     try {
@@ -111,6 +116,23 @@ export class LiveKitRoomSession {
       this.scheduleReconnect();
       throw err;
     }
+  }
+
+  /**
+   * Leave the room without exiting the process. Watchdog and reconnect stay
+   * off until the next start(), so an idle agent does not hold a LiveKit session.
+   */
+  async park(): Promise<void> {
+    if (this.closed || this.parked) return;
+    this.parked = true;
+    this.clearReconnectTimer();
+    this.clearNativeReconnectTimer();
+    this.clearWatchdog();
+    this.parking = this.teardownRoom({ disposeNative: false }).finally(() => {
+      this.parking = null;
+    });
+    await this.parking;
+    this.log.log("[livekit] parked — not in a room");
   }
 
   async stop(): Promise<void> {
@@ -289,7 +311,7 @@ export class LiveKitRoomSession {
   private startWatchdog(): void {
     this.clearWatchdog();
     this.watchdogTimer = setInterval(() => {
-      if (this.closed || this.connecting || this.reconnectTimer || this.nativeReconnecting) return;
+      if (this.closed || this.parked || this.connecting || this.reconnectTimer || this.nativeReconnecting) return;
       const room = this.room;
       if (!room) {
         this.log.warn("[livekit] watchdog: no room — scheduling reconnect");
@@ -319,7 +341,7 @@ export class LiveKitRoomSession {
   }
 
   private async onUnexpectedDisconnect(): Promise<void> {
-    if (this.closed || this.connecting || this.handlingDisconnect) return;
+    if (this.closed || this.parked || this.connecting || this.handlingDisconnect) return;
     // Let LiveKit finish a short native reconnect before we tear the room down.
     if (this.nativeReconnecting && this.nativeReconnectTimer) return;
     this.handlingDisconnect = true;
@@ -332,7 +354,7 @@ export class LiveKitRoomSession {
   }
 
   private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer) return;
+    if (this.closed || this.parked || this.reconnectTimer) return;
     const delay = nextReconnectDelayMs(this.reconnectAttempt);
     this.reconnectAttempt += 1;
     this.log.warn(
@@ -345,7 +367,7 @@ export class LiveKitRoomSession {
   }
 
   private async reconnectConnect(): Promise<void> {
-    if (this.closed || this.connecting || this.room) return;
+    if (this.closed || this.parked || this.connecting || this.room) return;
     try {
       await this.connectOnce();
       this.log.log("[livekit] reconnected");
@@ -405,6 +427,8 @@ export class LiveKitRoomSession {
     type: string;
     text?: string;
     reason?: string;
+    layout?: string;
+    display?: unknown;
   }): Promise<void> {
     await this.publishUiData("alfred.caption", event);
   }

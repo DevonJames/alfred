@@ -8,6 +8,7 @@ import type {
   ProviderHealth,
   ProviderManifest,
 } from "@alfred/contracts";
+import { chatModelById } from "@alfred/contracts";
 import OpenAI from "openai";
 
 export const XAI_GROK_PROVIDER_ID = "llm.xai.grok";
@@ -83,6 +84,8 @@ export class XaiGrokLLMProvider implements LLMProvider {
 
     const preset = request.modelPreset ?? "conversational";
     const effort = request.reasoningEffort ?? PRESET_EFFORT[preset];
+    const catalog = chatModelById(request.model);
+    const model = catalog?.provider === "xai" ? catalog.id : this.model;
 
     try {
       const tools = request.tools?.map((t) => ({
@@ -96,7 +99,7 @@ export class XaiGrokLLMProvider implements LLMProvider {
 
       const messages = toChatMessages(request);
       const body: Record<string, unknown> = {
-        model: this.model,
+        model,
         messages,
         stream: true,
         ...(tools?.length ? { tools } : {}),

@@ -2,23 +2,48 @@ import { open, readFile, stat } from "node:fs/promises";
 import {
   analyzePhoto,
   attachAudioNotePhoto,
+  attachAudioNoteVideo,
   audioMimeFromFilename,
   audioNoteFromEpisode,
   beginAudioNote,
   completeAudioNote,
   ingestAudioNote,
+  loadAudioNoteAsides,
+  saveAudioNoteAsides,
+  patchAudioNoteDetails,
   isAudioNoteEpisode,
+  replaceAudioNoteFile,
+  updateAudioNoteExpanded,
   updateAudioNotePhoto,
   updateAudioNoteProgress,
+  type AudioNoteAside,
   type AudioNoteMetadata,
   type AudioNotePhoto,
   type AudioNoteTemplate,
+  type AudioNoteVideo,
   type TaggedHash,
 } from "@alfred/memory";
+import { loadDesktopSettings } from "../desktop-settings.js";
 import { activeProfileId, oipForProfile } from "../oip-memory.js";
-import { probeAudioDurationSeconds } from "./audio-chunks.js";
+import {
+  extractVideoFirstFrame,
+  probeAudioDurationSeconds,
+  stitchVideoAudioClips,
+} from "./audio-chunks.js";
 import { createNoteJob, latestJobForNote, listNoteJobs, updateNoteJob, type NoteJob } from "./jobs.js";
-import { formatPhotoContext, summarizeAudioNote } from "./summarization.js";
+import {
+  briefAudioPath,
+  getNoteBriefAudioChunk,
+  getNoteBriefAudioMeta,
+  NOTE_BRIEF_CHUNK_BYTES,
+  readNoteBriefAudio,
+  speechHash,
+  synthesizeNoteBriefMp3,
+  writeNoteBriefAudio,
+} from "./brief-tts.js";
+import { formatNoteReport } from "./report.js";
+import { formatNoteForSpeech } from "./speech.js";
+import { expandAudioNote, formatPhotoContext, summarizeAudioNote } from "./summarization.js";
 import { transcribeAudioNote } from "./stt.js";
 
 export interface NoteAttendee {
@@ -47,6 +72,15 @@ export interface AudioNoteDto {
   jobId?: string;
   job?: NoteJob | null;
   photos: AudioNotePhotoDto[];
+  videos: AudioNoteVideoDto[];
+  expectedVideos: number;
+  videoAudioStitched: boolean;
+  expandedSummary: string | null;
+  expandedTakeaways: string[];
+}
+
+export interface AudioNoteVideoDto extends AudioNoteVideo {
+  url: string;
 }
 
 export interface AudioNotePhotoDto extends AudioNotePhoto {
@@ -88,6 +122,26 @@ function templateFromForm(raw: unknown): AudioNoteTemplate {
   return "freeform";
 }
 
+function toListDto(note: AudioNoteDto): AudioNoteDto {
+  return {
+    ...note,
+    transcript:
+      note.processingStatus === "processing" && !note.summary.trim()
+        ? note.transcript.slice(0, 280)
+        : "",
+    expandedSummary: null,
+    expandedTakeaways: [],
+    takeaways: [],
+    nextSteps: [],
+    openQuestions: [],
+    photos: note.photos.map((photo) => ({
+      ...photo,
+      analysis: undefined,
+      analysisError: undefined,
+    })),
+  };
+}
+
 function toDto(
   note: ReturnType<typeof audioNoteFromEpisode>,
   opts?: { jobId?: string; job?: NoteJob | null },
@@ -118,25 +172,45 @@ function toDto(
       ...photo,
       url: `/api/notes/${encodeURIComponent(note.id)}/photos/${encodeURIComponent(photo.id)}`,
     })),
+    videos: note.videos.map((video) => ({
+      ...video,
+      url: `/api/notes/${encodeURIComponent(note.id)}/videos/${encodeURIComponent(video.id)}`,
+    })),
+    expectedVideos: note.expectedVideos,
+    videoAudioStitched: note.videoAudioStitched,
+    expandedSummary: note.expandedSummary,
+    expandedTakeaways: note.expandedTakeaways,
+  };
+}
+
+function noteMemory(profileId?: string) {
+  return {
+    profileId: activeProfileId(profileId),
+    provider: oipForProfile(profileId),
   };
 }
 
 export async function listAudioNotes(profileId?: string): Promise<AudioNoteDto[]> {
   const memory = oipForProfile(profileId);
-  await memory.packages.ensureRoot();
-  memory.sqlite.open();
-  const seen = new Set<string>();
-  const rows = [
-    ...memory.sqlite.findBySearchSubstring("audio_note", 2000),
-    ...memory.sqlite.listByType("Episode", 2000),
-  ];
+  const ids = await memory.withExclusive(async () => {
+    await memory.packages.ensureRoot();
+    memory.sqlite.open();
+    const fromIndex = memory.sqlite.listAudioNoteEpisodes(500).map((row) => row.id);
+    if (fromIndex.length) return fromIndex;
+    // Older indexes may only have "audio_note" in search_text, not the dedicated query.
+    return memory.sqlite
+      .findBySearchSubstring("audio_note", 500)
+      .filter((row) => row.record_type === "Episode")
+      .map((row) => row.id);
+  });
   const notes: AudioNoteDto[] = [];
-  for (const row of rows) {
-    if (seen.has(row.id)) continue;
-    seen.add(row.id);
-    const rev = await memory.resolveRef(row.id);
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const rev = await memory.resolveRef(id);
     if (!isAudioNoteEpisode(rev)) continue;
-    notes.push(toDto(audioNoteFromEpisode(rev)));
+    notes.push(toListDto(toDto(audioNoteFromEpisode(rev))));
   }
   notes.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   return notes;
@@ -147,6 +221,23 @@ export async function getAudioNote(id: string, profileId?: string): Promise<Audi
   const rev = await memory.resolveRef(id);
   if (!isAudioNoteEpisode(rev)) return null;
   return toDto(audioNoteFromEpisode(rev));
+}
+
+export async function deleteAudioNote(id: string, profileId?: string): Promise<boolean> {
+  const note = await getAudioNote(id, profileId);
+  if (!note) return false;
+  await oipForProfile(profileId).delete(id);
+  return true;
+}
+
+export async function getNoteReport(
+  id: string,
+  view: "brief" | "expanded" = "brief",
+  profileId?: string,
+): Promise<{ markdown: string; filename: string } | null> {
+  const note = await getAudioNote(id, profileId);
+  if (!note) return null;
+  return formatNoteReport(note, { view });
 }
 
 export async function locateAudioNoteFile(
@@ -251,6 +342,17 @@ async function summarizeFromTranscript(opts: {
   return metadata;
 }
 
+async function resolveNoteProjectIds(opts: {
+  projectId?: string;
+  projectIds?: string[];
+}): Promise<string[] | undefined> {
+  if (opts.projectIds?.length) return opts.projectIds;
+  if (opts.projectId?.trim()) return [opts.projectId.trim()];
+  const settings = await loadDesktopSettings().catch(() => null);
+  const projectId = settings?.chatMemoryScope?.projectId?.trim();
+  return projectId ? [projectId] : undefined;
+}
+
 export async function createNoteFromAudio(opts: {
   bytes: Buffer;
   filename: string;
@@ -260,6 +362,8 @@ export async function createNoteFromAudio(opts: {
   attendees?: unknown;
   durationSeconds?: number;
   profileId?: string;
+  projectId?: string;
+  projectIds?: string[];
 }): Promise<AudioNoteDto> {
   const template = templateFromForm(opts.template);
   const attendees = attendeesFromForm(opts.attendees);
@@ -283,9 +387,9 @@ export async function createNoteFromAudio(opts: {
     transcript: transcribed.text,
     metadata,
     durationSeconds: opts.durationSeconds ?? transcribed.durationSeconds ?? undefined,
-    profileId: activeProfileId(opts.profileId),
+    projectIds: await resolveNoteProjectIds(opts),
+    ...noteMemory(opts.profileId),
   });
-  await oipForProfile(opts.profileId).rebuildIndexes();
   const note = await getAudioNote(result.episodeId, opts.profileId);
   if (!note) throw new Error("Note ingest succeeded but the episode could not be read");
   return note;
@@ -299,13 +403,18 @@ export async function queueNoteFromAudio(opts: {
   template?: string;
   attendees?: unknown;
   durationSeconds?: number;
+  expectedVideos?: number;
+  expectedAsides?: number;
   profileId?: string;
+  projectId?: string;
+  projectIds?: string[];
 }): Promise<{ job: NoteJob; note: AudioNoteDto }> {
   const template = templateFromForm(opts.template);
   const attendees = attendeesFromForm(opts.attendees);
   const mimeType = audioMimeFromFilename(opts.filename, opts.mimeType);
   const durationSeconds =
     opts.durationSeconds ?? (await probeAudioDurationSeconds(opts.bytes, opts.filename)) ?? undefined;
+  const projectIds = await resolveNoteProjectIds(opts);
   const started = await beginAudioNote({
     filename: opts.filename,
     bytes: opts.bytes,
@@ -314,9 +423,11 @@ export async function queueNoteFromAudio(opts: {
     template,
     attendees,
     durationSeconds,
-    profileId: activeProfileId(opts.profileId),
+    expectedVideos: opts.expectedVideos,
+    expectedAsides: opts.expectedAsides,
+    projectIds,
+    ...noteMemory(opts.profileId),
   });
-  await oipForProfile(opts.profileId).rebuildIndexes();
   const job = createNoteJob(started.episodeId);
   const note = await getAudioNote(started.episodeId, opts.profileId);
   if (!note) throw new Error("Note stub was not created");
@@ -332,6 +443,9 @@ export async function queueNoteFromAudio(opts: {
     template,
     attendees,
     durationSeconds,
+    expectedVideos: opts.expectedVideos,
+    expectedAsides: opts.expectedAsides,
+    projectIds,
     profileId: opts.profileId,
   });
   return { job, note: { ...note, jobId: job.id } };
@@ -366,6 +480,7 @@ export async function resumeInterruptedNoteJobs(profileId?: string): Promise<voi
       template: current.template,
       attendees: current.attendees.map((a) => a.name),
       durationSeconds: current.durationSeconds ?? undefined,
+      expectedVideos: current.expectedVideos,
       profileId,
     });
   }
@@ -388,13 +503,151 @@ export async function retryNoteDetails(id: string, profileId?: string): Promise<
     metadata,
     title: current.title,
     writeObservations: false,
-    profileId: activeProfileId(profileId),
+    ...noteMemory(profileId),
   });
-  await oipForProfile(profileId).rebuildIndexes();
   const next = await getAudioNote(id, profileId);
   if (!next) throw new Error("Note disappeared after retry");
   return next;
 }
+
+export async function expandNoteDetails(id: string, profileId?: string): Promise<AudioNoteDto> {
+  const current = await getAudioNote(id, profileId);
+  if (!current) throw new Error("Note not found");
+  if (!current.transcript.trim()) throw new Error("Note has no transcript to expand");
+  if (!current.summary.trim() && !current.takeaways.length) {
+    throw new Error("Generate the brief summary first, then expand it.");
+  }
+  const expanded = await expandAudioNote({
+    text: current.transcript,
+    noteType: current.template,
+    participants: current.attendees.map((a) => a.name),
+    photoContext: formatPhotoContext(current.photos),
+    briefSummary: current.summary,
+    briefTakeaways: current.takeaways,
+  });
+  if (!expanded.summary.trim() && !expanded.takeaways.length) {
+    throw new Error("Expansion returned an empty summary.");
+  }
+  await updateAudioNoteExpanded({
+    episodeId: id,
+    summary: expanded.summary,
+    takeaways: expanded.takeaways,
+    ...noteMemory(profileId),
+  });
+  const next = await getAudioNote(id, profileId);
+  if (!next) throw new Error("Note disappeared after expand");
+  return next;
+}
+
+export interface NoteDetailsPatch {
+  title?: string;
+  summary?: string;
+  takeaways?: string[];
+  nextSteps?: Array<{ text: string; assignee?: string; dueDate?: string }>;
+  openQuestions?: string[];
+  attendees?: unknown;
+  location?: string | null;
+  template?: string;
+  expandedSummary?: string | null;
+  expandedTakeaways?: string[];
+}
+
+export async function updateNoteDetails(
+  id: string,
+  patch: NoteDetailsPatch,
+  profileId?: string,
+): Promise<AudioNoteDto> {
+  const current = await getAudioNote(id, profileId);
+  if (!current) throw new Error("Note not found");
+  const attendees =
+    patch.attendees === undefined ? current.attendees.map((a) => a.name) : attendeesFromForm(patch.attendees);
+  const metadata: AudioNoteMetadata = {
+    summary: patch.summary !== undefined ? patch.summary.trim() : current.summary,
+    takeaways: patch.takeaways ?? current.takeaways,
+    nextSteps: patch.nextSteps ?? current.nextSteps,
+    openQuestions: patch.openQuestions ?? current.openQuestions,
+    attendees,
+    template: patch.template ? templateFromForm(patch.template) : current.template,
+    location:
+      patch.location === undefined ? current.location ?? undefined : patch.location?.trim() || undefined,
+  };
+  await patchAudioNoteDetails({
+    episodeId: id,
+    title: patch.title?.trim() || current.title,
+    metadata,
+    ...(patch.expandedSummary !== undefined || patch.expandedTakeaways !== undefined
+      ? {
+          expandedSummary: patch.expandedSummary ?? current.expandedSummary ?? "",
+          expandedTakeaways: patch.expandedTakeaways ?? current.expandedTakeaways,
+        }
+      : {}),
+    ...noteMemory(profileId),
+  });
+  return {
+    ...current,
+    title: patch.title?.trim() || current.title,
+    template: metadata.template,
+    summary: metadata.summary,
+    takeaways: metadata.takeaways,
+    nextSteps: metadata.nextSteps,
+    openQuestions: metadata.openQuestions,
+    attendees: attendees.map((name) => ({ name })),
+    location: metadata.location ?? null,
+    expandedSummary:
+      patch.expandedSummary !== undefined
+        ? (patch.expandedSummary ?? "").trim() || null
+        : current.expandedSummary,
+    expandedTakeaways: patch.expandedTakeaways ?? current.expandedTakeaways,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export async function briefNoteMe(
+  id: string,
+  opts?: { view?: "brief" | "expanded"; profileId?: string },
+): Promise<{
+  speech: string;
+  hash: string;
+  audioUrl: string;
+  mimeType: string;
+  byteLength: number;
+}> {
+  const current = await getAudioNote(id, opts?.profileId);
+  if (!current) throw new Error("Note not found");
+  if (current.processingStatus !== "completed") {
+    throw new Error("Wait until the note finishes analyzing.");
+  }
+  const useExpanded =
+    opts?.view === "expanded" &&
+    Boolean((current.expandedSummary || "").trim() || current.expandedTakeaways.length);
+  const speech = formatNoteForSpeech({
+    title: current.title,
+    summary: useExpanded ? current.expandedSummary : current.summary,
+    takeaways: useExpanded ? current.expandedTakeaways : current.takeaways,
+    nextSteps: current.nextSteps,
+    openQuestions: current.openQuestions,
+    attendees: current.attendees,
+    location: current.location,
+  });
+  if (!speech.trim()) throw new Error("There's nothing to brief on that note yet.");
+  const hash = speechHash(speech);
+  let file = await readNoteBriefAudio(id, hash, opts?.profileId);
+  if (!file) {
+    const bytes = await synthesizeNoteBriefMp3(speech);
+    await writeNoteBriefAudio(id, speech, bytes, opts?.profileId);
+    file = await readNoteBriefAudio(id, hash, opts?.profileId);
+  }
+  if (!file) throw new Error("Couldn't save the briefing audio.");
+  return {
+    speech,
+    hash,
+    audioUrl: `/api/notes/${encodeURIComponent(id)}/brief-me/audio?hash=${encodeURIComponent(hash)}`,
+    mimeType: file.mimeType,
+    byteLength: file.byteLength,
+  };
+}
+
+export { briefAudioPath, getNoteBriefAudioChunk, getNoteBriefAudioMeta, NOTE_BRIEF_CHUNK_BYTES, readNoteBriefAudio };
 
 export async function retryNoteTranscript(id: string, profileId?: string): Promise<NoteJob> {
   const current = await getAudioNote(id, profileId);
@@ -406,7 +659,7 @@ export async function retryNoteTranscript(id: string, profileId?: string): Promi
     transcript: current.transcript || "[Retrying transcription…]",
     processingStatus: "processing",
     durationSeconds: current.durationSeconds ?? undefined,
-    profileId: activeProfileId(profileId),
+    ...noteMemory(profileId),
   }).catch(() => undefined);
   const job = createNoteJob(id);
   const { enqueueNoteWork } = await import("./queue.js");
@@ -421,6 +674,7 @@ export async function retryNoteTranscript(id: string, profileId?: string): Promi
     template: current.template,
     attendees: current.attendees.map((a) => a.name),
     durationSeconds: current.durationSeconds ?? undefined,
+    expectedVideos: current.expectedVideos,
     profileId,
   });
   return job;
@@ -477,7 +731,7 @@ async function analyzeAttachedNotePhoto(opts: {
       photoId: opts.photoId,
       analysis: toPhotoAnalysis(analysis),
       analysisStatus: "completed",
-      profileId: activeProfileId(opts.profileId),
+      ...noteMemory(opts.profileId),
     });
     const current = await getAudioNote(opts.noteId, opts.profileId);
     if (current?.processingStatus === "completed" && current.transcript.trim()) {
@@ -492,7 +746,7 @@ async function analyzeAttachedNotePhoto(opts: {
       photoId: opts.photoId,
       analysisStatus: "failed",
       analysisError: message,
-      profileId: activeProfileId(opts.profileId),
+      ...noteMemory(opts.profileId),
     }).catch(() => undefined);
   }
 }
@@ -504,6 +758,7 @@ export async function attachNotePhoto(opts: {
   mimeType?: string;
   offsetSeconds: number;
   capturedAt?: string;
+  sourceVideoId?: string;
   profileId?: string;
 }): Promise<AudioNotePhotoDto> {
   const current = await getAudioNote(opts.noteId, opts.profileId);
@@ -519,7 +774,8 @@ export async function attachNotePhoto(opts: {
     offsetSeconds: opts.offsetSeconds,
     capturedAt: opts.capturedAt,
     analysisStatus: "pending",
-    profileId: activeProfileId(opts.profileId),
+    sourceVideoId: opts.sourceVideoId,
+    ...noteMemory(opts.profileId),
   });
 
   void analyzeAttachedNotePhoto({
@@ -602,6 +858,243 @@ export async function getNotePhotoChunk(
   profileId?: string,
 ): Promise<{ index: number; data: string; totalChunks: number; byteLength: number } | null> {
   const file = await locateNotePhoto(noteId, photoId, profileId);
+  if (!file) return null;
+  const totalChunks = Math.max(1, Math.ceil(file.byteLength / chunkSize));
+  if (!Number.isInteger(index) || index < 0 || index >= totalChunks) {
+    throw new Error("Invalid chunk index");
+  }
+  const start = index * chunkSize;
+  const length = Math.min(chunkSize, file.byteLength - start);
+  const handle = await open(file.path, "r");
+  try {
+    const bytes = Buffer.alloc(length);
+    const read = await handle.read(bytes, 0, length, start);
+    return {
+      index,
+      data: bytes.subarray(0, read.bytesRead).toString("base64"),
+      totalChunks,
+      byteLength: file.byteLength,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function waitForExpectedVideos(
+  id: string,
+  expected: number,
+  timeoutMs = 120_000,
+  profileId?: string,
+): Promise<AudioNoteDto | null> {
+  if (expected <= 0) return getAudioNote(id, profileId);
+  const deadline = Date.now() + timeoutMs;
+  let current = await getAudioNote(id, profileId);
+  while (current) {
+    if (current.videos.length >= expected) return current;
+    if (Date.now() >= deadline) return current;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    current = await getAudioNote(id, profileId);
+  }
+  return current;
+}
+
+export async function waitForExpectedAsides(
+  id: string,
+  expected: number,
+  timeoutMs = 120_000,
+  profileId?: string,
+): Promise<AudioNoteAside[]> {
+  if (expected <= 0) return [];
+  const deadline = Date.now() + timeoutMs;
+  let current = await loadAudioNoteAsides({ episodeId: id, ...noteMemory(profileId) });
+  while (current.length < expected && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    current = await loadAudioNoteAsides({ episodeId: id, ...noteMemory(profileId) });
+  }
+  return current;
+}
+
+export async function attachNoteAsides(opts: {
+  noteId: string;
+  asides: AudioNoteAside[];
+  profileId?: string;
+}): Promise<AudioNoteAside[]> {
+  const current = await getAudioNote(opts.noteId, opts.profileId);
+  if (!current) throw new Error("Note not found");
+  return saveAudioNoteAsides({
+    episodeId: opts.noteId,
+    asides: opts.asides,
+    ...noteMemory(opts.profileId),
+  });
+}
+
+export async function stitchNoteVideosIntoAudio(
+  noteId: string,
+  profileId?: string,
+  extraClips: Array<{
+    bytes: Buffer;
+    filename: string;
+    offsetSeconds: number;
+    durationSeconds: number;
+    audioFileOffsetSeconds?: number;
+  }> = [],
+): Promise<boolean> {
+  const note = await getAudioNote(noteId, profileId);
+  if (!note || note.videoAudioStitched || (!note.videos.length && !extraClips.length)) return false;
+  const audio = await readAudioNoteBytes(noteId, profileId);
+  if (!audio) return false;
+  const clips = [...extraClips];
+  for (const video of note.videos) {
+    const file = await readNoteVideoBytes(noteId, video.id, profileId);
+    if (!file) continue;
+    clips.push({
+      bytes: file.bytes,
+      filename: file.filename,
+      offsetSeconds: video.offsetSeconds,
+      durationSeconds: video.durationSeconds,
+      audioFileOffsetSeconds: video.audioFileOffsetSeconds,
+    });
+  }
+  if (!clips.length) return false;
+  const stitched = await stitchVideoAudioClips({
+    noteBytes: audio.bytes,
+    noteFilename: audio.filename,
+    clips,
+  });
+  if (!stitched) return false;
+  await replaceAudioNoteFile({
+    episodeId: noteId,
+    bytes: stitched.bytes,
+    filename: stitched.filename,
+    mimeType: stitched.mimeType,
+    durationSeconds: stitched.durationSeconds ?? undefined,
+    videoAudioStitched: true,
+    ...noteMemory(profileId),
+  });
+  return true;
+}
+
+export async function attachNoteVideo(opts: {
+  noteId: string;
+  bytes: Buffer;
+  filename: string;
+  mimeType?: string;
+  offsetSeconds: number;
+  durationSeconds: number;
+  audioFileOffsetSeconds?: number;
+  capturedAt?: string;
+  profileId?: string;
+}): Promise<AudioNoteVideoDto> {
+  const current = await getAudioNote(opts.noteId, opts.profileId);
+  if (!current) throw new Error("Note not found");
+  if (opts.bytes.length === 0) throw new Error("video is required");
+  if (opts.bytes.length > 300 * 1024 * 1024) throw new Error("video is larger than 300 MB");
+
+  const video = await attachAudioNoteVideo({
+    episodeId: opts.noteId,
+    filename: opts.filename,
+    bytes: opts.bytes,
+    mimeType: opts.mimeType,
+    offsetSeconds: opts.offsetSeconds,
+    durationSeconds: opts.durationSeconds,
+    audioFileOffsetSeconds: opts.audioFileOffsetSeconds,
+    capturedAt: opts.capturedAt,
+    ...noteMemory(opts.profileId),
+  });
+
+  const alreadyHasFrame = current.photos.some(
+    (photo) =>
+      photo.sourceVideoId === video.id ||
+      Math.abs(photo.offsetSeconds - video.offsetSeconds) <= 1,
+  );
+  if (!alreadyHasFrame) {
+    const frame = await extractVideoFirstFrame(opts.bytes, opts.filename);
+    if (frame) {
+      await attachNotePhoto({
+        noteId: opts.noteId,
+        bytes: frame.bytes,
+        filename: `video-frame-${Date.now()}.jpg`,
+        mimeType: frame.mimeType,
+        offsetSeconds: opts.offsetSeconds,
+        capturedAt: opts.capturedAt,
+        profileId: opts.profileId,
+      }).catch((err) => {
+        console.warn("[notes] video first-frame analysis failed:", err);
+      });
+    }
+  }
+
+  const next = await getAudioNote(opts.noteId, opts.profileId);
+  const dto = next?.videos.find((item) => item.id === video.id);
+  if (!dto) {
+    return {
+      ...video,
+      url: `/api/notes/${encodeURIComponent(opts.noteId)}/videos/${encodeURIComponent(video.id)}`,
+    };
+  }
+  return dto;
+}
+
+export async function locateNoteVideo(
+  noteId: string,
+  videoId: string,
+  profileId?: string,
+): Promise<{ path: string; mimeType: string; filename: string; byteLength: number } | null> {
+  const note = await getAudioNote(noteId, profileId);
+  const video = note?.videos.find((item) => item.id === videoId || item.artifactId === videoId);
+  if (!video) return null;
+  const memory = oipForProfile(profileId);
+  const artifact = await memory.resolveRef(video.artifactId);
+  if (!artifact?.contentHash) return null;
+  const absolute = await memory.artifacts.findAbsolute(artifact.contentHash as TaggedHash);
+  if (!absolute) return null;
+  const info = await stat(absolute);
+  return {
+    path: absolute,
+    mimeType: video.mimeType || artifact.mimeType || "video/mp4",
+    filename: video.filename || artifact.originalFilename || "note-video.mp4",
+    byteLength: info.size,
+  };
+}
+
+export async function readNoteVideoBytes(
+  noteId: string,
+  videoId: string,
+  profileId?: string,
+): Promise<{ bytes: Buffer; mimeType: string; filename: string } | null> {
+  const file = await locateNoteVideo(noteId, videoId, profileId);
+  if (!file) return null;
+  return {
+    bytes: await readFile(file.path),
+    mimeType: file.mimeType,
+    filename: file.filename,
+  };
+}
+
+export async function getNoteVideoMeta(
+  noteId: string,
+  videoId: string,
+  chunkSize: number,
+  profileId?: string,
+): Promise<{ filename: string; mimeType: string; byteLength: number; totalChunks: number } | null> {
+  const file = await locateNoteVideo(noteId, videoId, profileId);
+  if (!file) return null;
+  return {
+    filename: file.filename,
+    mimeType: file.mimeType,
+    byteLength: file.byteLength,
+    totalChunks: Math.max(1, Math.ceil(file.byteLength / chunkSize)),
+  };
+}
+
+export async function getNoteVideoChunk(
+  noteId: string,
+  videoId: string,
+  index: number,
+  chunkSize: number,
+  profileId?: string,
+): Promise<{ index: number; data: string; totalChunks: number; byteLength: number } | null> {
+  const file = await locateNoteVideo(noteId, videoId, profileId);
   if (!file) return null;
   const totalChunks = Math.max(1, Math.ceil(file.byteLength / chunkSize));
   if (!Number.isInteger(index) || index < 0 || index >= totalChunks) {

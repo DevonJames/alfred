@@ -28,21 +28,19 @@ import {
   writeConversationalMemory,
 } from "@alfred/memory";
 import { createInMemoryPersistence } from "@alfred/persistence";
+import { demoCompanion, demoSystemInstructions } from "./demo-companion.js";
 import {
   FakeLLMProvider,
   FakeSTTProvider,
   FakeTTSProvider,
   ProviderRegistry,
 } from "@alfred/providers";
-import {
-  OPENAI_TERRA_PROVIDER_ID,
-  OpenAiResponsesLLMProvider,
-} from "@alfred/provider-openai";
-import {
-  resolveGrokApiKey,
-  XAI_GROK_PROVIDER_ID,
-  XaiGrokLLMProvider,
-} from "@alfred/provider-xai";
+import { isLocalOnly, orderedCloudLlmSlots } from "@alfred/core";
+import { LOCAL_LLAMA_PROVIDER_ID, LocalLlamaLLMProvider } from "@alfred/provider-local";
+import { OpenAiResponsesLLMProvider } from "@alfred/provider-openai";
+import { VeniceLLMProvider, veniceApiKey } from "@alfred/provider-venice";
+import { resolveGrokApiKey, XaiGrokLLMProvider } from "@alfred/provider-xai";
+import { loadDesktopSettings } from "./desktop-settings.js";
 import { oipForProfile, personaDirForProfile } from "./oip-memory.js";
 import { createAppleReminderPort } from "./reminder-port.js";
 import { agendaBriefingEvents } from "./agenda-briefing.js";
@@ -130,15 +128,34 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
 
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
   const grokKey = resolveGrokApiKey();
+  const veniceKey = veniceApiKey();
   const llmIds: string[] = [];
+  const localOnly = isLocalOnly();
+  const providerPrefs = await loadDesktopSettings();
 
-  if (openaiKey) {
-    registry.registerLlm(new OpenAiResponsesLLMProvider({ apiKey: openaiKey }));
-    llmIds.push(OPENAI_TERRA_PROVIDER_ID);
-  }
-  if (grokKey) {
-    registry.registerLlm(new XaiGrokLLMProvider({ apiKey: grokKey }));
-    llmIds.push(XAI_GROK_PROVIDER_ID);
+  if (localOnly) {
+    registry.registerLlm(new LocalLlamaLLMProvider());
+    llmIds.push(LOCAL_LLAMA_PROVIDER_ID);
+  } else {
+    const slots = orderedCloudLlmSlots(
+      { provider: providerPrefs.llmPrimaryProvider, model: providerPrefs.llmPrimaryModel },
+      { provider: providerPrefs.llmSecondaryProvider, model: providerPrefs.llmSecondaryModel },
+      { venice: veniceKey, openai: openaiKey, xai: grokKey },
+    );
+    for (const slot of slots) {
+      if (slot.provider === "venice" && veniceKey) {
+        registry.registerLlm(new VeniceLLMProvider({ apiKey: veniceKey, model: slot.model }));
+      } else if (slot.provider === "openai" && openaiKey) {
+        registry.registerLlm(
+          new OpenAiResponsesLLMProvider({ apiKey: openaiKey, defaultModel: slot.model }),
+        );
+      } else if (slot.provider === "xai" && grokKey) {
+        registry.registerLlm(new XaiGrokLLMProvider({ apiKey: grokKey, model: slot.model }));
+      }
+      llmIds.push(slot.providerId);
+    }
+    registry.registerLlm(new LocalLlamaLLMProvider());
+    llmIds.push(LOCAL_LLAMA_PROVIDER_ID);
   }
   if (llmIds.length === 0) {
     const llmId = "llm.desktop.fake";
@@ -182,6 +199,8 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
     },
   };
 
+  const demo = demoCompanion();
+
   const config: UserConfiguration = {
     profile: {
       id: profileId,
@@ -203,7 +222,9 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
       { category: "browser", orderedHarnessIds: ["harness.x-ingest", "harness.openclaw"] },
       { category: "general", orderedHarnessIds: ["harness.alfred-home", "harness.openclaw"] },
     ],
-    systemInstructions: process.env.ALFRED_ARCHIVE_URL?.trim()
+    systemInstructions: demo
+      ? demoSystemInstructions(demo)
+      : process.env.ALFRED_ARCHIVE_URL?.trim()
       ? "You are HYPATIA, the librarian of a local Alexandria archive. Name the records you use. Distinguish source documents from AI analysis. Never state a truth score or percentage. Keep spoken answers short."
       : "You are ALFRED, a helpful personal assistant. Be concise. Use retrieved memory when relevant. For calendars on this Mac, use delegate_task with category calendar and the user's own wording, including the clock time and calendar name. If a calendar question is answered, call delegate_task again instead of repeating the question. When they ask what is next on their agenda or schedule, always call delegate_task with category calendar — do not guess the first item of the day. For camera or approvals, use delegate_task with category household.",
   };
@@ -218,6 +239,7 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
   const personaContext = await loadPersonaContext(personaDir);
 
   const agents = new AgentRouter();
+  if (!demo) {
   agents.register(createAlfredHomeHarness({ getContext: () => homeContext }));
   agents.register(createCalendarGatewayHarness({ profileId }));
   agents.register(createDocsIngestHarness({ profileId }));
@@ -231,6 +253,7 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
       capture: composeNotesCaptureAdapter(createPlaywrightCaptureAdapter()),
     }),
   );
+  }
   agents.setRoutingRules(config.agentRouting);
 
   const briefing = createBriefingController({
@@ -239,9 +262,11 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
     agendaEvents: agendaBriefingEvents,
   });
   const lights = createElgatoLightsController();
-  void lights.refresh().catch((err) => {
-    console.warn("[text-session] Elgato light discovery failed:", err);
-  });
+  if (!demo) {
+    void lights.refresh().catch((err) => {
+      console.warn("[text-session] Elgato light discovery failed:", err);
+    });
+  }
 
   const session = new SessionOrchestrator({
     sessionId: `sess_${sessionKey.replace(/[^a-zA-Z0-9:_-]/g, "_")}`,
@@ -254,7 +279,7 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
     clock,
     personaContext,
     speech: { chunkDurationMs: 0, charsPerChunk: 10_000 },
-    conversational: {
+    ...(demo ? { toolsEnabled: false as const } : { conversational: {
       reminders: createAppleReminderPort(briefing),
       structuredMemory: {
         remember: (write) => writeConversationalMemory(oip, write),
@@ -307,7 +332,11 @@ async function buildRuntime(sessionKey: string, parts: SessionKeyParts): Promise
         });
         return speech;
       },
-    },
+      invalidateBriefingCache: async () => {
+        await briefing.invalidateTodayCache();
+        return "I've cleared today's daily briefing cache. The next briefing will rebuild from live sources.";
+      },
+    } }),
   });
   await session.start();
 

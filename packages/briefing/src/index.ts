@@ -3,9 +3,13 @@ export {
   fitnessPlanIsCurrent,
   formatFitnessMarkdown,
   formatFitnessSpeech,
+  speakFitnessMedicine,
+  speakFitnessMeal,
   speakFitnessPlan,
+  speakFitnessWorkout,
   type FitnessDayPlan,
   type FitnessMeal,
+  type FitnessMedicine,
   type FitnessWorkout,
 } from "./fitness.js";
 export {
@@ -53,6 +57,34 @@ export {
   saveFitnessDayPlan,
   saveFitnessFocus,
 } from "./fitness-store.js";
+export {
+  financeDisplayLines,
+  financePlanIsCurrent,
+  formatFinanceMarkdown,
+  formatFinancePlanPrompt,
+  formatFinanceSpeech,
+  isFinanceFocusKind,
+  speakFinancePlan,
+  type FinanceBill,
+  type FinanceCard,
+  type FinanceDayPlan,
+  type FinanceDebt,
+  type FinanceFocusKind,
+  type FinancePayoff,
+} from "./finance.js";
+export {
+  clearFinanceDayPlan,
+  clearFinanceFocus,
+  FinanceStoreError,
+  formatFinanceFocusPrompt,
+  loadCurrentFinanceDayPlan,
+  parseFinanceDayPlan,
+  readFinanceDayPlan,
+  readFinanceFocus,
+  readNewestFinanceFocus,
+  saveFinanceDayPlan,
+  saveFinanceFocus,
+} from "./finance-store.js";
 export { loadBriefingConfig, type BriefingConfig, type LaunchesMode } from "./config.js";
 export {
   BriefingController,
@@ -143,7 +175,12 @@ export {
   type BriefingModuleSetting,
 } from "./modules.js";
 export { formatBriefingAsMarkdown, formatBriefingForSpeech } from "./format.js";
-export { detectBriefingIntent, wantsLaunches, type BriefingIntentKind } from "./intent.js";
+export {
+  detectBriefingIntent,
+  looksLikeInvalidateBriefingCache,
+  wantsLaunches,
+  type BriefingIntentKind,
+} from "./intent.js";
 export { BriefingStateStore, isSoftOfferEligible, type BriefingOfferState } from "./state.js";
 export type {
   BriefingData,

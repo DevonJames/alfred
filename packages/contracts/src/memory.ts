@@ -24,11 +24,20 @@ export const MemoryProviderManifestSchema = z.object({
 });
 export type MemoryProviderManifest = z.infer<typeof MemoryProviderManifestSchema>;
 
+export const MemoryScopeSchema = z
+  .object({
+    projectId: z.string().optional(),
+    mode: z.enum(["global", "none"]).optional(),
+  })
+  .optional();
+export type MemoryScope = z.infer<typeof MemoryScopeSchema>;
+
 export const MemoryQuerySchema = z.object({
   text: z.string(),
   limit: z.number().int().positive().default(8),
   sessionId: z.string().optional(),
   profileId: z.string().optional(),
+  memoryScope: MemoryScopeSchema,
 });
 export type MemoryQuery = z.infer<typeof MemoryQuerySchema>;
 

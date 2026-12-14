@@ -65,6 +65,31 @@
       button.primary { color: #042018; background: var(--mint); border-color: var(--mint); }
       .actions { display: flex; gap: 0.5rem; margin-top: 0.8rem; }
       select.calendar { width: 100%; }
+      .pause {
+        display: flex;
+        gap: 0.75rem;
+        align-items: flex-start;
+        margin: 1rem 0 0.35rem;
+        padding: 0.75rem 0.85rem;
+        border: 1px solid var(--line);
+        background: rgba(8, 14, 22, 0.72);
+      }
+      .pause label {
+        display: flex;
+        gap: 0.55rem;
+        align-items: flex-start;
+        margin: 0;
+        text-transform: none;
+        letter-spacing: 0;
+        font-size: 0.82rem;
+        color: var(--fg);
+        cursor: pointer;
+      }
+      .pause input { margin-top: 0.15rem; }
+      .pause .copy { display: flex; flex-direction: column; gap: 0.25rem; }
+      .pause .copy strong { font-weight: 600; }
+      .pause .copy span { color: var(--muted); font-size: 0.72rem; line-height: 1.4; }
+      .pause.is-on { border-color: rgba(224, 192, 126, 0.45); }
     </style>
   </head>
   <body>
@@ -75,6 +100,15 @@
         Pick a category from the <a id="weekly-plan" href="/agenda/standard-plan">weekly plan</a>, or a custom name that hosts several. A category can sit in more than one block, and its hours are split across them.
         <a id="back" href="/agenda">Back to Agenda</a>
       </p>
+      <div class="pause" id="pause-row">
+        <label>
+          <input type="checkbox" id="temporarily-disabled" />
+          <span class="copy">
+            <strong>Temporarily disable</strong>
+            <span>Hide blocks on Agenda for vacation or travel. Your block list stays saved — turn this off when you’re back.</span>
+          </span>
+        </label>
+      </div>
       <p class="status" id="status"></p>
       <div id="blocks"></div>
       <div class="actions">
@@ -95,9 +129,17 @@
       let calendars = [];
       let blocks = [];
       let categories = [];
+      let temporarilyDisabled = false;
 
       function setStatus(text) {
         document.getElementById("status").textContent = text || "";
+      }
+
+      function syncPause() {
+        const box = document.getElementById("temporarily-disabled");
+        const row = document.getElementById("pause-row");
+        box.checked = temporarilyDisabled;
+        row.classList.toggle("is-on", temporarilyDisabled);
       }
 
       function blank() {
@@ -276,8 +318,29 @@
         calendars = calendarBody.calendars || [];
         blocks = (blockBody.blocks || []).map((block) => ({ ...block, categoryIds: block.categoryIds || [] }));
         categories = planBody.categories || [];
+        temporarilyDisabled = blockBody.temporarilyDisabled === true;
+        syncPause();
         paint();
       }
+
+      document.getElementById("temporarily-disabled").addEventListener("change", async (event) => {
+        const next = event.target.checked === true;
+        setStatus("");
+        const res = await fetch(api("/agenda/blocks"), {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ temporarilyDisabled: next }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          event.target.checked = temporarilyDisabled;
+          setStatus(body.error || "Could not update");
+          return;
+        }
+        temporarilyDisabled = body.temporarilyDisabled === true;
+        syncPause();
+        setStatus(temporarilyDisabled ? "Time blocks hidden on Agenda until you turn this off." : "Time blocks are on again.");
+      });
 
       document.getElementById("add").addEventListener("click", () => {
         blocks = [...document.querySelectorAll(".block")].map(readCard);
@@ -295,7 +358,10 @@
         const res = await fetch(api("/agenda/blocks"), {
           method: "PUT",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ blocks: payload }),
+          body: JSON.stringify({
+            blocks: payload,
+            temporarilyDisabled: document.getElementById("temporarily-disabled").checked === true,
+          }),
         });
         const body = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -303,6 +369,8 @@
           return;
         }
         blocks = body.blocks || [];
+        temporarilyDisabled = body.temporarilyDisabled === true;
+        syncPause();
         paint();
         setStatus("Saved.");
       });

@@ -11,6 +11,8 @@ export type ConversationSummary = {
   stack?: ConversationStack;
   preview: string;
   messageCount: number;
+  /** Memory project this chat is filed under. Null means it sits outside every project. */
+  projectId?: string | null;
 };
 
 export type ConversationMessage = {
@@ -29,5 +31,7 @@ export type ConversationIndexFile = {
   activeId: string | null;
   /** After New chat — next ensureActive creates a fresh conversation. */
   forceNewNext: boolean;
+  /** Project for the conversation created by the next forced New chat. */
+  pendingProjectId?: string | null;
   conversations: ConversationSummary[];
 };

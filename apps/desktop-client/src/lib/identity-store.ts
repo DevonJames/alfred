@@ -4,6 +4,7 @@
  */
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { desktopDataFile } from "./data-root.js";
 
 export interface DesktopClientIdentity {
   desktopClientId: string;
@@ -15,8 +16,7 @@ export interface DesktopClientIdentity {
 function identityPath(): string {
   const override = process.env.ALFRED_DESKTOP_IDENTITY_PATH;
   if (override) return resolve(override);
-  // apps/desktop-client → repo root data/
-  return resolve(process.cwd(), "../../data/desktop-client/identity.json");
+  return desktopDataFile("identity.json");
 }
 
 export async function loadIdentity(): Promise<DesktopClientIdentity | null> {

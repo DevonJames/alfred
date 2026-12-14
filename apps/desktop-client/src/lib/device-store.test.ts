@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -77,5 +77,24 @@ describe("device-store pairing", () => {
     expect(await deleteDevice(device.id)).toBe(true);
     expect(await listDevices()).toEqual([]);
     expect(await deleteDevice(device.id)).toBe(false);
+  });
+
+  it("does not throw when devices.json is truncated", async () => {
+    const { device } = await createPendingDevice({ name: "Kept" });
+    await writeFile(process.env.ALFRED_DESKTOP_DEVICES_PATH!, "");
+    const listed = await listDevices();
+    expect(listed.some((item) => item.id === device.id)).toBe(true);
+  });
+
+  it("restores devices from backup after a wiped file", async () => {
+    const { device } = await createPendingDevice({ name: "Backup" });
+    const path = process.env.ALFRED_DESKTOP_DEVICES_PATH!;
+    const snapshot = await readFile(path, "utf8");
+    await writeFile(`${path}.bak`, snapshot);
+    process.env.ALFRED_DESKTOP_DEVICES_PATH = join(dir, "other-devices.json");
+    await writeFile(process.env.ALFRED_DESKTOP_DEVICES_PATH, "");
+    await writeFile(`${process.env.ALFRED_DESKTOP_DEVICES_PATH}.bak`, snapshot);
+    const listed = await listDevices();
+    expect(listed.some((item) => item.id === device.id)).toBe(true);
   });
 });

@@ -1,7 +1,9 @@
 import type { BriefingData } from "./types.js";
 import type { LaunchInfo } from "./launches.js";
 import type { NewsHeadline } from "./news.js";
+import { formatCommuteLine } from "./commute.js";
 import type { WeatherData } from "./weather.js";
+import { financeDisplayLines } from "./finance.js";
 import { fitnessDisplayLines } from "./fitness.js";
 import { medicineDisplayLines } from "./medicine.js";
 
@@ -37,12 +39,18 @@ export function formatBriefingForDisplay(
 
   const weather = data.weather ? weatherLines(data.weather) : [];
   if (weather.length) sections.push({ id: "weather", lines: asLines(weather) });
+  if (data.commute) {
+    sections.push({ id: "commute", title: "Commute", lines: asLines([formatCommuteLine(data.commute)]) });
+  }
 
   const agenda = agendaLines(data, timezone);
   if (agenda.length) sections.push({ id: "agenda", title: "Agenda", lines: asLines(agenda) });
 
-  const fitness = fitnessSections(data);
+  const fitness = fitnessSections(data, now, timezone);
   sections.push(...fitness);
+
+  const finance = financeLines(data);
+  if (finance.length) sections.push({ id: "finance", title: "Helmsman", lines: asLines(finance) });
 
   const medicine = medicineLines(data);
   if (medicine.length) {
@@ -158,15 +166,26 @@ function medicineLines(data: BriefingData): string[] {
   return medicineDisplayLines(data.medicine);
 }
 
-function fitnessSections(data: BriefingData): BriefingDisplaySection[] {
+function financeLines(data: BriefingData): string[] {
+  if (!data.finance) return [];
+  return financeDisplayLines(data.finance);
+}
+
+function fitnessSections(data: BriefingData, now: Date, timezone: string): BriefingDisplaySection[] {
   if (!data.fitness) return [];
-  const lines = fitnessDisplayLines(data.fitness);
+  const lines = fitnessDisplayLines(data.fitness, now, timezone);
   const sections: BriefingDisplaySection[] = [];
   if (lines.training.length) {
     sections.push({ id: "training", title: "Training", lines: asLines(lines.training) });
   }
   if (lines.meals.length) {
     sections.push({ id: "meals", title: "Meals", lines: asLines(lines.meals) });
+  }
+  if (lines.medicine.length) {
+    sections.push({ id: "fitness-medicine", title: "Medicine", lines: asLines(lines.medicine) });
+  }
+  if (lines.practices.length) {
+    sections.push({ id: "embodiment", title: "Embodiment", lines: asLines(lines.practices) });
   }
   return sections;
 }

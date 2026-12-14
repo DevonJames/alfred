@@ -1,4 +1,5 @@
-import { composeNotesCaptureAdapter, ingestDocsFolders, ingestXNotes } from "@alfred/memory";
+import { composeNotesCaptureAdapter, ingestDocsFolders, ingestXNotes, sweepMissingEmbeddings } from "@alfred/memory";
+import { oipForProfile } from "./oip-memory.js";
 import { createPlaywrightCaptureAdapter } from "@alfred/browser";
 import { localDateTimeParts } from "@alfred/briefing";
 
@@ -19,6 +20,7 @@ export function startXIngestScheduler(): () => void {
   const docsHm = parseHm(docsSchedule);
   let lastXDay = "";
   let lastDocsDay = "";
+  let lastSweepAt = 0;
   const tick = async () => {
     const now = new Date();
     const local = localDateTimeParts(now, timezone);
@@ -35,6 +37,15 @@ export function startXIngestScheduler(): () => void {
         );
       } catch (err) {
         console.error("[x-ingest] scheduled run failed:", err);
+      }
+    }
+    if (Date.now() - lastSweepAt > 10 * 60 * 1000) {
+      lastSweepAt = Date.now();
+      try {
+        const swept = await sweepMissingEmbeddings(oipForProfile(profileId));
+        if (swept.embedded) console.log(`[memory] embedded ${swept.embedded} records`);
+      } catch (err) {
+        console.error("[memory] embedding sweep failed:", err);
       }
     }
     if (local.hour === docsHm.hour && local.minute === docsHm.minute && lastDocsDay !== day) {

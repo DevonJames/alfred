@@ -40,8 +40,14 @@ describe("briefing prefs file", () => {
       includeMedicineMorning: true,
       includeMedicineMidday: true,
       includeMedicineEvening: true,
+      includeFitness: false,
+      includeFinance: false,
       newsSources: ["NPR", "BBC News"],
       agendaCalendarIds: ["work-cal"],
+      includeCommute: true,
+      homeAddress: "1 Home Street",
+      workAddress: "2 Work Plaza",
+      commuteSwitchTime: "16:30",
     });
     const loaded = await loadBriefingPrefs();
     expect(loaded.launchesMode).toBe("on");
@@ -54,7 +60,41 @@ describe("briefing prefs file", () => {
     expect(loaded.includeMedicineMorning).toBe(true);
     expect(loaded.includeMedicineMidday).toBe(false);
     expect(loaded.includeMedicineEvening).toBe(false);
+    expect(loaded.includeFitness).toBe(false);
+    expect(loaded.includeFinance).toBe(false);
     expect(loaded.newsSources).toEqual(["NPR", "BBC News"]);
     expect(loaded.agendaCalendarIds).toEqual(["work-cal"]);
+    expect(loaded.includeCommute).toBe(true);
+    expect(loaded.homeAddress).toBe("1 Home Street");
+    expect(loaded.workAddress).toBe("2 Work Plaza");
+    expect(loaded.commuteSwitchTime).toBe("16:30");
+  });
+
+  it("defaults fitness and finance includes on when omitted", async () => {
+    const { writeFile, mkdir } = await import("node:fs/promises");
+    const dir = await mkdtemp(path.join(tmpdir(), "alfred-prefs-"));
+    dirs.push(dir);
+    const file = path.join(dir, "prefs.json");
+    process.env.BRIEFING_PREFS_PATH = file;
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      file,
+      JSON.stringify({
+        launchesMode: "request",
+        launchLocationIds: "11",
+        includeCrypto: true,
+        cryptoId: "bitcoin",
+        includeMetals: false,
+        metalSymbol: "gold",
+        includeIngestedNotes: true,
+        includeMedicineMorning: false,
+        newsSources: ["AP News"],
+        agendaCalendarIds: [],
+      }),
+      "utf8",
+    );
+    const loaded = await loadBriefingPrefs();
+    expect(loaded.includeFitness).toBe(true);
+    expect(loaded.includeFinance).toBe(true);
   });
 });

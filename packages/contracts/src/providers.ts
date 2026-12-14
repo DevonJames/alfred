@@ -109,6 +109,8 @@ export const LlmGenerateRequestSchema = z.object({
   correlationId: z.string().optional(),
   reasoningEffort: LlmReasoningEffortSchema.optional(),
   modelPreset: LlmModelPresetSchema.optional(),
+  /** Vendor model id from the chat catalog (adapters ignore ids they do not serve). */
+  model: z.string().min(1).optional(),
   previousResponseId: z.string().optional(),
   tools: z
     .array(

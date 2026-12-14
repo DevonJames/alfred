@@ -19,6 +19,7 @@ import {
   updateIdentity,
   type DesktopClientIdentity,
 } from "./identity-store.js";
+import { prefixHtmlForProxy, relayFetchTimeoutMs, stripRelayProxyPrefix } from "./proxy-html.js";
 import { closeAllSpeechRelays, handleSpeechRelayMessage } from "./speech-relay.js";
 
 const CLOUD_URL = process.env.ALFRD_CLOUD_URL ?? "https://api.alfrd.net";
@@ -298,6 +299,17 @@ function connectRelayTunnel(serverId: string, serverToken: string) {
   });
 }
 
+function isRelayBinaryContentType(contentType: string): boolean {
+  const type = contentType.toLowerCase().split(";")[0]?.trim() || "";
+  return (
+    type.startsWith("audio/") ||
+    type.startsWith("image/") ||
+    type.startsWith("video/") ||
+    type === "application/octet-stream" ||
+    type === "application/pdf"
+  );
+}
+
 async function handleRelayRequest(
   ws: WebSocket,
   requestId: string,
@@ -309,8 +321,7 @@ async function handleRelayRequest(
   const serverPort = relayListenPort;
   const baseUrl = `http://127.0.0.1:${serverPort}`;
 
-  // Strip /proxy/:serverId prefix if somehow included
-  const cleanPath = path.startsWith("/proxy/") ? path.replace(/^\/proxy\/[^/]+/, "") : path;
+  const cleanPath = stripRelayProxyPrefix(path);
 
   try {
     const resp = await fetch(`${baseUrl}${cleanPath}`, {
@@ -320,10 +331,21 @@ async function handleRelayRequest(
         host: `127.0.0.1:${serverPort}`,
       },
       body: body && !["GET", "HEAD", "DELETE"].includes(method.toUpperCase()) ? body : undefined,
-      signal: AbortSignal.timeout(25_000),
+      signal: AbortSignal.timeout(relayFetchTimeoutMs(cleanPath)),
     });
 
-    const responseBody = await resp.text();
+    if (resp.status >= 400 || /\/notes(\/|$)/.test(cleanPath)) {
+      console.log(`[CloudConnect] ${method} ${cleanPath} → ${resp.status}`);
+    }
+
+    const contentType = resp.headers.get("content-type") || "";
+    const binary = isRelayBinaryContentType(contentType);
+    let responseBody = binary
+      ? Buffer.from(await resp.arrayBuffer()).toString("base64")
+      : await resp.text();
+    if (!binary && contentType.toLowerCase().includes("text/html") && currentDesktopClientId) {
+      responseBody = prefixHtmlForProxy(responseBody, `/proxy/${currentDesktopClientId}`);
+    }
     const responseHeaders: Record<string, string> = {};
     resp.headers.forEach((value, key) => {
       // Skip hop-by-hop headers
@@ -339,6 +361,7 @@ async function handleRelayRequest(
         status: resp.status,
         headers: responseHeaders,
         body: responseBody,
+        bodyEncoding: binary ? "base64" : "utf8",
       }),
     );
   } catch (err) {

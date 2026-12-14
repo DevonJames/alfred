@@ -6,6 +6,7 @@ import {
   addWatchedDocsFolder,
   listWatchedDocsFolders,
   removeWatchedDocsFolder,
+  renameWatchedDocsFolder,
 } from "./docs-folders.js";
 
 describe("docs-folders", () => {
@@ -74,5 +75,53 @@ describe("docs-folders", () => {
     const removed = await removeWatchedDocsFolder(added.source.id, "p");
     expect(removed.path).toBe(path.resolve(docs));
     expect((await listWatchedDocsFolders("p")).folders).toEqual([]);
+  });
+
+  it("lists the most recently added folder first", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-docsui-order-"));
+    dirs.push(root);
+    process.env.ALFRED_PROFILE_ID = "p";
+    process.env.ALFRED_X_INGEST_DIR = path.join(root, "ingest");
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+    delete process.env.OPENAI_API_KEY;
+
+    const older = path.join(root, "older");
+    const newer = path.join(root, "newer");
+    await mkdir(older, { recursive: true });
+    await mkdir(newer, { recursive: true });
+    await writeFile(path.join(older, "a.md"), "# A\n");
+    await writeFile(path.join(newer, "b.md"), "# B\n");
+
+    await addWatchedDocsFolder({ path: older, label: "Older docs", ingest: false });
+    await addWatchedDocsFolder({ path: newer, label: "Newer docs", ingest: false });
+
+    const listed = await listWatchedDocsFolders("p");
+    expect(listed.folders.map((f) => f.label)).toEqual(["Newer docs", "Older docs"]);
+  });
+
+  it("renames a watched folder label and keeps the same id", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "alfred-docsui-rename-"));
+    dirs.push(root);
+    process.env.ALFRED_PROFILE_ID = "p";
+    process.env.ALFRED_X_INGEST_DIR = path.join(root, "ingest");
+    process.env.ALFRED_MEMORY_OIP_PATH = path.join(root, "oip");
+    process.env.ALFRED_PERSONA_DIR = path.join(root, "persona");
+    delete process.env.OPENAI_API_KEY;
+
+    const docs = path.join(root, "notes");
+    await mkdir(docs, { recursive: true });
+    await writeFile(path.join(docs, "readme.md"), "# Hello\n\nWatched folder.\n");
+    const added = await addWatchedDocsFolder({ path: docs, label: "Project notes" });
+
+    const renamed = await renameWatchedDocsFolder({
+      id: added.source.id,
+      label: "Lab notes",
+      profileId: "p",
+    });
+    expect(renamed.source.id).toBe(added.source.id);
+    expect(renamed.source.label).toBe("Lab notes");
+    expect(renamed.previousLabel).toBe("Project notes");
+    expect((await listWatchedDocsFolders("p")).folders[0]?.label).toBe("Lab notes");
   });
 });

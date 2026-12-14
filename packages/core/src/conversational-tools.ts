@@ -13,6 +13,7 @@ import {
   GET_SPACE_WEATHER_TOOL,
   GET_WEATHER_ALERTS_TOOL,
   GET_WEATHER_FORECAST_TOOL,
+  INVALIDATE_BRIEFING_CACHE_TOOL,
   REMEMBER_MEMORY_TOOL,
   SUMMARIZE_NEWS_ARTICLE_TOOL,
   UPDATE_REMINDER_TOOL,
@@ -45,6 +46,8 @@ export interface ConversationalPorts {
   lights?: StudioLightsPort;
   /** Design and save a user briefing section from a spoken request. */
   addBriefingModule?: (request: string) => Promise<string>;
+  /** Clear today's daily briefing cache so the next brief rebuilds. */
+  invalidateBriefingCache?: () => Promise<string>;
 }
 
 type ToolSchema = {
@@ -79,6 +82,7 @@ export function conversationalCapabilities(ports?: ConversationalPorts): string[
   }
   if (ports?.lights) caps.push("control_studio_lights");
   if (ports?.addBriefingModule) caps.push("add_briefing_module");
+  if (ports?.invalidateBriefingCache) caps.push("invalidate_briefing_cache");
   return caps;
 }
 
@@ -106,6 +110,9 @@ export function conversationalToolSchemas(ports?: ConversationalPorts): ToolSche
   }
   if (ports?.lights) tools.push(CONTROL_STUDIO_LIGHTS_TOOL as unknown as ToolSchema);
   if (ports?.addBriefingModule) tools.push(ADD_BRIEFING_MODULE_TOOL as unknown as ToolSchema);
+  if (ports?.invalidateBriefingCache) {
+    tools.push(INVALIDATE_BRIEFING_CACHE_TOOL as unknown as ToolSchema);
+  }
   return tools;
 }
 
@@ -151,6 +158,9 @@ export async function applyConversationalTool(
   if (toolName === "add_briefing_module" && ports.addBriefingModule) {
     const request = typeof args.request === "string" ? args.request : "";
     return { mode: "replace", speech: await ports.addBriefingModule(request) };
+  }
+  if (toolName === "invalidate_briefing_cache" && ports.invalidateBriefingCache) {
+    return { mode: "replace", speech: await ports.invalidateBriefingCache() };
   }
   if (toolName === "remember_memory" && ports.structuredMemory) {
     return { mode: "ack", speech: await applyRemember(ports.structuredMemory, args) };

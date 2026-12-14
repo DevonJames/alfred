@@ -21,10 +21,15 @@
     "speech-engine:create": "pnpm --filter @alfred/desktop-client exec tsx src/create-speech-engine.ts",
     "client": "pnpm --filter @alfred/voice-client dev",
     "desktop": "pnpm --filter @alfred/desktop-client start",
+    "intelligence-daemon": "pnpm --filter @alfred/intelligence-daemon start",
     "alfredbot": "pnpm --filter @alfred/alfredbot start",
     "sidecar": "ALFRED_SIDECAR_MODE=true ALFRD_CLOUD_DISABLED=true pnpm --filter @alfred/desktop-client start:sidecar",
     "mint-token": "pnpm --filter @alfred/voice-agent run mint-token",
     "memory": "pnpm --filter @alfred/voice-agent memory",
+    "friend-broker": "pnpm --filter @alfred/friend-broker start",
+    "friend-code": "pnpm --filter @alfred/friend-broker run code",
+    "friend-revoke": "pnpm --filter @alfred/friend-broker run revoke",
+    "friend-zip": "bash scripts/package-friend-app.sh",
     "clean": "pnpm -r exec rm -rf dist"
   },
   "devDependencies": {

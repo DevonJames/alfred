@@ -11,14 +11,17 @@ import {
   createBriefingModuleFromAsk,
   formatNewsForDisplay,
   looksLikeAddBriefingModule,
+  looksLikeInvalidateBriefingCache,
   lookupCurrentTime,
   lookupLiveCryptoPrice,
   lookupLiveMetalsPrice,
   lookupLiveNewsHeadlines,
   lookupLiveWeatherForecast,
   speakSituationalRequest,
+  readFinanceDayPlan,
   readFitnessDayPlan,
   speakFitnessPlan,
+  formatFinancePlanPrompt,
   summarizeNewsArticle,
   type BriefingController,
   type BriefingDisplay,
@@ -28,12 +31,14 @@ import {
 import {
   extractBargeInText,
   hasInterruptCue,
+  isChatUtterance,
   isEchoTranscript,
   looksLikeDocsIngestTask,
   looksLikeXIngestTask,
   normalizeForEcho,
   parseMarketsIntent,
   parseNewsIntent,
+  parseNvcVoiceCommand,
   parseSituationalIntent,
   parseStudioLightIntent,
   parseTimeIntent,
@@ -41,11 +46,18 @@ import {
   resolveNewsFollowUp,
   createHttpArchivePort,
 } from "@alfred/core";
+import { applyNvcSpeechCommand, nvcSpeechExtraSystem } from "./nvc-speech.js";
 import { createElgatoLightsController, type ElgatoLightsController } from "@alfred/elgato";
+import { isLocalOnly, orderedCloudLlmSlots } from "@alfred/core";
+import { LocalLlamaLLMProvider } from "@alfred/provider-local";
 import { OpenAiResponsesLLMProvider } from "@alfred/provider-openai";
+import { VeniceLLMProvider, veniceApiKey } from "@alfred/provider-venice";
 import { resolveGrokApiKey, XaiGrokLLMProvider } from "@alfred/provider-xai";
+import { loadDesktopSettings } from "./desktop-settings.js";
 import { ElevenLabsClient, type SpeechEngineAttachment } from "@elevenlabs/elevenlabs-js";
 import type { Server } from "node:http";
+import { createRequire } from "node:module";
+import { currentShipExtraSystem, demoCompanion } from "./demo-companion.js";
 import { agendaBriefingEvents } from "./agenda-briefing.js";
 import { answerAgendaTurn, answerLooseScheduleTurn, currentAgendaEar } from "./agenda-turn.js";
 import { loadTaskReminders } from "./message-commitments.js";
@@ -53,6 +65,7 @@ import { noteConversationTurn } from "./conversation-thread.js";
 import { appendLive2ConversationTurn } from "./conversation-history.js";
 import { formatTalkFocusSystem, readTalkFocus } from "@alfred/memory";
 import { oipForProfile } from "./oip-memory.js";
+import { currentVoiceStack, selectedElevenLabsVoiceId } from "./voice-choice.js";
 import { cancelTextSession, delegateTextSessionTask, getTextSession, rememberSpokenNews, resetTextSession } from "./text-session.js";
 
 const WS_PATH = "/ws";
@@ -81,7 +94,7 @@ function takeVerbatimSpeech(): string | null {
 }
 
 export function isSpeechEngineStack(): boolean {
-  return (process.env.ALFRED_VOICE_STACK ?? "").trim().toLowerCase() === "live2";
+  return currentVoiceStack() === "live2";
 }
 
 export function speechEngineReady(): boolean {
@@ -213,6 +226,21 @@ const ECHO_COOLDOWN_MS = Number(process.env.ALFRED_ECHO_COOLDOWN_MS ?? 2500);
  * run here. The mic is closed while he speaks. A follow-up that contains a
  * word he did not just say is a new turn; a replay of his line is not.
  */
+function isMicJunk(text: string): boolean {
+  const heard = text.trim();
+  if (!heard) return true;
+  if (/^(?:\.{1,}|…+|[hm]+|[ua]+h+|[ua]+m+)[.!?…]*$/i.test(heard)) return true;
+  return heard.length < 2;
+}
+
+/** Ship cues are typed in on purpose. Overlap with the last reply is not echo. */
+function acceptDemoTranscript(text: string, _assistant: string, lastUser: string): string | null {
+  const heard = text.trim();
+  if (isMicJunk(heard)) return null;
+  if (lastUser && normalizeForEcho(heard) === normalizeForEcho(lastUser)) return null;
+  return heard;
+}
+
 export function acceptLiveTranscript(
   text: string,
   assistant: string,
@@ -259,10 +287,29 @@ let briefing: BriefingController | undefined;
 /** Same short briefing salutation cascade asks the conversational model for. */
 export const greetingLlm: GreetingLlm = async (messages) => {
   const providers = [];
-  const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  if (openaiKey) providers.push(new OpenAiResponsesLLMProvider({ apiKey: openaiKey }));
-  const grokKey = resolveGrokApiKey();
-  if (grokKey) providers.push(new XaiGrokLLMProvider({ apiKey: grokKey }));
+  if (isLocalOnly()) {
+    providers.push(new LocalLlamaLLMProvider());
+  } else {
+    const openaiKey = process.env.OPENAI_API_KEY?.trim();
+    const grokKey = resolveGrokApiKey();
+    const veniceKey = veniceApiKey();
+    const prefs = await loadDesktopSettings();
+    const slots = orderedCloudLlmSlots(
+      { provider: prefs.llmPrimaryProvider, model: prefs.llmPrimaryModel },
+      { provider: prefs.llmSecondaryProvider, model: prefs.llmSecondaryModel },
+      { venice: veniceKey, openai: openaiKey, xai: grokKey },
+    );
+    for (const slot of slots) {
+      if (slot.provider === "venice" && veniceKey) {
+        providers.push(new VeniceLLMProvider({ apiKey: veniceKey, model: slot.model }));
+      } else if (slot.provider === "openai" && openaiKey) {
+        providers.push(new OpenAiResponsesLLMProvider({ apiKey: openaiKey, defaultModel: slot.model }));
+      } else if (slot.provider === "xai" && grokKey) {
+        providers.push(new XaiGrokLLMProvider({ apiKey: grokKey, model: slot.model }));
+      }
+    }
+    providers.push(new LocalLlamaLLMProvider());
+  }
   for (const llm of providers) {
     try {
       let text = "";
@@ -375,6 +422,16 @@ async function lightsInventoryHint(): Promise<string | undefined> {
  * Cascade answers lights, situational lookups, weather, news, docs ingest, and X ingest before the LLM.
  */
 async function toolSpeech(key: string, text: string): Promise<string | null> {
+  if (looksLikeInvalidateBriefingCache(text)) {
+    try {
+      await briefingController().invalidateTodayCache();
+      console.log("[speech-engine] briefing cache invalidated");
+      return "I've cleared today's daily briefing cache. The next briefing will rebuild from live sources.";
+    } catch (err) {
+      console.error("[speech-engine] briefing cache invalidate failed:", err);
+      return "I couldn't clear the briefing cache just now.";
+    }
+  }
   if (looksLikeAddBriefingModule(text)) {
     try {
       const created = await createBriefingModuleFromAsk({ request: text, llm: greetingLlm });
@@ -566,7 +623,11 @@ async function briefingTurn(text: string): Promise<BriefingTurn> {
     return {};
   } catch (err) {
     console.error("[speech-engine] briefing failed:", err);
-    if (/\bbrief/i.test(text) && !looksLikeAddBriefingModule(text)) {
+    if (
+      /\bbrief/i.test(text) &&
+      !looksLikeAddBriefingModule(text) &&
+      !looksLikeInvalidateBriefingCache(text)
+    ) {
       return { speak: "I couldn't put the briefing together just now." };
     }
     return {};
@@ -596,7 +657,13 @@ function playbackTailMs(text: string): number {
 }
 
 /** Yield text-brain tokens as they arrive so Speech Engine can start TTS early. */
-function streamReply(key: string, text: string, signal: AbortSignal): AsyncIterable<string> {
+function streamReply(
+  key: string,
+  text: string,
+  signal: AbortSignal,
+  modelId?: string,
+  memoryScope?: { projectId?: string; mode?: "global" | "none" },
+): AsyncIterable<string> {
   const queue: string[] = [];
   let wake: (() => void) | null = null;
   let finished = false;
@@ -610,7 +677,29 @@ function streamReply(key: string, text: string, signal: AbortSignal): AsyncItera
   activeReplyKeys.add(key);
   const work = (async () => {
     if (repliesHushed || signal.aborted) return;
-    const brief = await briefingTurn(text);
+    if (demoCompanion()) {
+      const session = await getTextSession({ sessionKey: key });
+      if (signal.aborted) return;
+      if (modelId) session.setChatModel(modelId);
+      let spoken = "";
+      await session.handleUserUtterance({
+        text,
+        extraSystem: currentShipExtraSystem(),
+        modelId,
+        memoryScope,
+        onToken: (delta) => {
+          if (repliesHushed || !delta) return;
+          spoken += delta;
+          if (signal.aborted) return;
+          queue.push(delta);
+          nudge();
+        },
+      });
+      if (signal.aborted && spoken.trim()) stashAbortedReply(key, text, spoken.trim());
+      return;
+    }
+    const chatOnly = isChatUtterance(text);
+    const brief = chatOnly ? {} : await briefingTurn(text);
     if (brief.speak) {
       if (brief.newsHeadlines?.length) {
         recentNews = brief.newsHeadlines;
@@ -631,7 +720,7 @@ function streamReply(key: string, text: string, signal: AbortSignal): AsyncItera
     }
     if (signal.aborted) return;
     clearBriefingHud();
-    const direct = await toolSpeech(key, text);
+    const direct = chatOnly ? null : await toolSpeech(key, text);
     if (signal.aborted) return;
     if (direct) {
       const spoken = withBriefingOffer(direct, brief.offerCloser);
@@ -644,7 +733,7 @@ function streamReply(key: string, text: string, signal: AbortSignal): AsyncItera
       nudge();
       return;
     }
-    const archiveUrl = process.env.ALFRED_ARCHIVE_URL?.trim();
+    const archiveUrl = chatOnly ? "" : process.env.ALFRED_ARCHIVE_URL?.trim();
     if (archiveUrl) {
       try {
         const spoken = await createHttpArchivePort(archiveUrl).ask(text);
@@ -659,23 +748,41 @@ function streamReply(key: string, text: string, signal: AbortSignal): AsyncItera
         console.error("[speech-engine] archive ask failed:", err);
       }
     }
-    const lightsHint = await lightsInventoryHint();
+    const lightsHint = chatOnly ? undefined : await lightsInventoryHint();
     const timezone =
       process.env.BRIEFING_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const now = new Date();
-    const planSpeech = speakFitnessPlan(await readFitnessDayPlan(), now, timezone);
-    const planHint = planSpeech.startsWith("I don't")
+    const planSpeech = chatOnly ? "" : speakFitnessPlan(await readFitnessDayPlan(), now, timezone);
+    const planHint =
+      chatOnly || planSpeech.startsWith("I don't")
+        ? ""
+        : `Today's FitnessAlly plan. Use this only when the user asks what they are eating or training. Do not invent meals or workouts. ${planSpeech}`;
+    const financeSpeech = chatOnly
       ? ""
-      : `Today's FitnessAlly plan. Use this only when the user asks what they are eating or training. Do not invent meals or workouts. ${planSpeech}`;
+      : formatFinancePlanPrompt(await readFinanceDayPlan(), now, timezone);
+    const financeHint = !financeSpeech || financeSpeech.startsWith("I don't") ? "" : financeSpeech;
     const talkFocus = await readTalkFocus();
     const talkHint = talkFocus ? formatTalkFocusSystem(talkFocus) : "";
-    const extraSystem = [brief.offerHint, lightsHint, planHint, talkHint].filter(Boolean).join("\n\n");
+    const nvcHint = nvcSpeechExtraSystem();
+    const extraSystem = (
+      chatOnly
+        ? [talkHint, nvcHint]
+        : [brief.offerHint, lightsHint, planHint, financeHint, talkHint, nvcHint]
+    )
+      .filter(Boolean)
+      .join("\n\n");
     const session = await getTextSession({ sessionKey: key });
     if (signal.aborted) return;
+    if (modelId) session.setChatModel(modelId);
     let streamed = "";
+    const settings = await import("./desktop-settings.js");
+    const storedScope =
+      memoryScope ?? settings.normalizeChatScope((await settings.loadDesktopSettings()).chatMemoryScope);
     await session.handleUserUtterance({
       text,
       extraSystem: extraSystem || undefined,
+      modelId,
+      memoryScope: storedScope,
       onToken: (delta) => {
         if (repliesHushed || signal.aborted || !delta) return;
         streamed += delta;
@@ -699,7 +806,7 @@ function streamReply(key: string, text: string, signal: AbortSignal): AsyncItera
     });
 
   const onAbort = () => {
-    void cancelTextSession({ sessionKey: key });
+    if (!demoCompanion()) void cancelTextSession({ sessionKey: key });
     finished = true;
     nudge();
   };
@@ -736,7 +843,11 @@ const TYPED_CHAT_KEY = "typed-chat";
  */
 export async function generateSilentTextReply(
   text: string,
-  opts?: { signal?: AbortSignal },
+  opts?: {
+    signal?: AbortSignal;
+    modelId?: string;
+    memoryScope?: { projectId?: string; mode?: "global" | "none" };
+  },
 ): Promise<string> {
   const trimmed = text.trim();
   if (!trimmed) return "";
@@ -746,7 +857,7 @@ export async function generateSilentTextReply(
     console.warn("[speech-engine] conversation history (typed user) failed:", err),
   );
   let reply = "";
-  for await (const chunk of streamReply(TYPED_CHAT_KEY, trimmed, signal)) {
+  for await (const chunk of streamReply(TYPED_CHAT_KEY, trimmed, signal, opts?.modelId, opts?.memoryScope)) {
     reply += chunk;
   }
   const out = reply.trim();
@@ -763,8 +874,131 @@ export async function generateSilentTextReply(
   return out;
 }
 
+let httpServerRef: Server | undefined;
+
+/** Remember the HTTP server. The Speech Engine socket attaches on the first Realtime session, not at boot. */
+export function bindSpeechEngineServer(server: Server): void {
+  httpServerRef = server;
+}
+
+export async function applyElevenLabsVoice(voiceId: string): Promise<void> {
+  const apiKey = process.env.ELEVENLABS_API_KEY?.trim() || process.env.ELEVEN_API_KEY?.trim();
+  const engineId = speechEngineId();
+  const id = voiceId.trim();
+  if (!apiKey || !engineId || !id) return;
+  const elevenlabs = new ElevenLabsClient({ apiKey });
+  await elevenlabs.speechEngine.update(engineId, { tts: { voiceId: id } });
+}
+
+export async function ensureSpeechEngine(): Promise<void> {
+  if (!httpServerRef) throw new Error("Speech Engine server is not ready");
+  if (!ready) await attachSpeechEngine(httpServerRef);
+  await applyElevenLabsVoice(selectedElevenLabsVoiceId());
+}
+
+const require = createRequire(import.meta.url);
+
+/**
+ * A muted conversation mic still commits "..." while a reply is streaming.
+ * Ack the blip and leave the reply that is already speaking alone.
+ * Alfred's Talk screen does not hit this; its mic is closed while he is audible.
+ */
+function installDemoTurnGuard(): void {
+  if (!demoCompanion()) return;
+  const loaded = require("@elevenlabs/elevenlabs-js/wrapper/speech-engine/SpeechEngineSession.js") as {
+    SpeechEngineSession: {
+      prototype: {
+        __demoTurnGuard?: boolean;
+        __replyOpen?: boolean;
+        __heldJunk?: number[];
+        handleMessage: (msg: unknown) => void;
+        streamResponse: (stream: AsyncIterable<string>) => Promise<void>;
+        send: (msg: unknown) => void;
+        sendAgentResponse: (content: string, isFinal: boolean, eventId?: number) => void;
+        currentAbortController: AbortController | null;
+        currentEventId?: number;
+        closed: boolean;
+      };
+    };
+  };
+  const proto = loaded.SpeechEngineSession.prototype;
+  if (proto.__demoTurnGuard) return;
+  proto.__demoTurnGuard = true;
+  const originalSend = proto.send;
+  const flushHeld = (session: { __heldJunk?: number[]; closed: boolean }) => {
+    const held = session.__heldJunk || [];
+    session.__heldJunk = [];
+    if (session.closed) return;
+    for (const eventId of held) {
+      try {
+        originalSend.call(session, {
+          type: "agent_response",
+          content: "",
+          event_id: eventId,
+          is_final: true,
+        });
+      } catch {
+        /* socket already gone */
+      }
+    }
+  };
+  const originalHandle = proto.handleMessage;
+  proto.handleMessage = function (this: typeof proto, msg: unknown) {
+    const event = msg as {
+      type?: string;
+      event_id?: number;
+      user_transcript?: Array<{ role?: string; content?: string }>;
+    };
+    if (event?.type === "user_transcript" && this.__replyOpen) {
+      const list = Array.isArray(event.user_transcript) ? event.user_transcript : [];
+      let heard = "";
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const item = list[i];
+        if (item?.role === "user" && item.content?.trim()) {
+          heard = item.content.trim();
+          break;
+        }
+      }
+      if (isMicJunk(heard)) {
+        if (event.event_id != null) {
+          this.__heldJunk = this.__heldJunk || [];
+          this.__heldJunk.push(event.event_id);
+        }
+        console.log(`[speech-engine] mic junk ignored during reply: ${heard.slice(0, 80)}`);
+        return;
+      }
+    }
+    return originalHandle.call(this, msg);
+  };
+  const originalStream = proto.streamResponse;
+  proto.streamResponse = function (this: typeof proto, stream: AsyncIterable<string>) {
+    const eventId = this.currentEventId;
+    this.__replyOpen = true;
+    const done = () => {
+      if (this.currentEventId === eventId) this.__replyOpen = false;
+      flushHeld(this);
+    };
+    return originalStream.call(this, stream).then(
+      (value) => {
+        done();
+        return value;
+      },
+      (err: unknown) => {
+        if (!this.closed && eventId != null) {
+          try {
+            this.sendAgentResponse("", true, eventId);
+          } catch {
+            /* socket already gone */
+          }
+        }
+        done();
+        throw err;
+      },
+    );
+  };
+}
+
 export async function attachSpeechEngine(httpServer: Server): Promise<void> {
-  if (!isSpeechEngineStack()) return;
   const apiKey = process.env.ELEVENLABS_API_KEY?.trim() || process.env.ELEVEN_API_KEY?.trim();
   const engineId = speechEngineId();
   if (!apiKey || !engineId) {
@@ -795,6 +1029,7 @@ export async function attachSpeechEngine(httpServer: Server): Promise<void> {
       ],
     },
   });
+  installDemoTurnGuard();
   const engine = await elevenlabs.speechEngine.get(engineId);
   attachment = engine.attach(httpServer, WS_PATH, {
     debug: process.env.ALFRED_SPEECH_ENGINE_DEBUG === "1",
@@ -812,7 +1047,7 @@ export async function attachSpeechEngine(httpServer: Server): Promise<void> {
       const spoken = [memory.recentSpoken, memory.lastAssistant].filter(Boolean).join("\n");
       const speaking = Date.now() < memory.echoGuardUntil;
       const raw = latestUserText(transcript);
-      const verbatim = takeVerbatimSpeech();
+      const verbatim = demoCompanion() ? null : takeVerbatimSpeech();
       if (verbatim && !signal.aborted) {
         repliesHushed = false;
         memory.lastAssistant = verbatim;
@@ -827,7 +1062,40 @@ export async function attachSpeechEngine(httpServer: Server): Promise<void> {
         }
         return;
       }
-      const text = acceptLiveTranscript(raw, spoken, memory.lastUser, speaking);
+      if (demoCompanion() && isMicJunk(raw)) {
+        console.log(`[speech-engine] mic junk ignored: ${raw.trim().slice(0, 80)}`);
+        if (!signal.aborted) {
+          try {
+            await session.sendResponse("");
+          } catch (err) {
+            console.warn(
+              "[speech-engine] junk ack failed:",
+              err instanceof Error ? err.message : err,
+            );
+          }
+        }
+        return;
+      }
+      const text = demoCompanion()
+        ? acceptDemoTranscript(raw, spoken, memory.lastUser)
+        : acceptLiveTranscript(raw, spoken, memory.lastUser, speaking);
+      if (text && !signal.aborted) {
+        const nvcIntent = parseNvcVoiceCommand(text);
+        if (nvcIntent) {
+          applyNvcSpeechCommand(
+            nvcIntent.action === "end"
+              ? { action: "end" }
+              : {
+                  action: "start",
+                  mode: nvcIntent.config.mode,
+                  heat: nvcIntent.config.heat,
+                  beginner: nvcIntent.config.beginner,
+                  topic: nvcIntent.config.topic,
+                  topicSource: nvcIntent.config.topicSource,
+                },
+          );
+        }
+      }
       if (!text || signal.aborted) {
         const sameAsk =
           Boolean(raw.trim()) &&
@@ -892,6 +1160,7 @@ export async function attachSpeechEngine(httpServer: Server): Promise<void> {
       memory.echoGuardUntil = Date.now() + 120_000;
       turnMemory.set(key, memory);
       const epoch = replyEpoch;
+      if (!demoCompanion()) {
       // Daily briefing must win over Agenda ear. With the ear armed, turns go
       // through the calendar LLM (situational tools, no play_daily_briefing) —
       // which is how "brief me" was answering with aurora / earthquakes.
@@ -931,6 +1200,7 @@ export async function attachSpeechEngine(httpServer: Server): Promise<void> {
           console.error("[speech-engine] agenda speak failed:", err);
         }
         return;
+      }
       }
       console.log(`[speech-engine] user: ${text.slice(0, 160)}`);
       noteConversationTurn("user", text);
@@ -1024,11 +1294,13 @@ export async function mintSpeechEngineConversationToken(): Promise<
         "Speech Engine is not configured. Set ELEVENLABS_API_KEY and ELEVENLABS_SPEECH_ENGINE_ID, then restart `make alfred VOICE=live2`.",
     };
   }
-  if (!ready) {
+  try {
+    await ensureSpeechEngine();
+  } catch (err) {
     return {
       ok: false,
       status: 503,
-      error: "Speech Engine WebSocket is not attached yet. Check desktop logs for [speech-engine].",
+      error: err instanceof Error ? err.message : String(err),
     };
   }
   try {

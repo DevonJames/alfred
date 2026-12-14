@@ -1,4 +1,5 @@
 import type { CaptionMessage } from "./captions.js";
+import { createReplyDownloadSelect } from "./export-reply.js";
 import { markdownToHtml } from "./markdown.js";
 
 export type ThreadMessage = {
@@ -124,13 +125,22 @@ export class TranscriptThread {
     this.root.replaceChildren();
     for (const m of this.messages) {
       if (!m.text && m.streaming) continue;
-      const el = document.createElement("p");
-      el.className = `bubble bubble-${m.role}${m.streaming ? " streaming" : ""}`;
       if (m.role === "assistant") {
+        const row = document.createElement("div");
+        row.className = `bubble-row${m.streaming ? " streaming" : ""}`;
+        const el = document.createElement("p");
+        el.className = `bubble bubble-assistant${m.streaming ? " streaming" : ""}`;
         el.innerHTML = markdownToHtml(m.text);
-      } else {
-        el.textContent = m.text;
+        row.appendChild(el);
+        if (!m.streaming) {
+          row.appendChild(createReplyDownloadSelect(m.text));
+        }
+        this.root.appendChild(row);
+        continue;
       }
+      const el = document.createElement("p");
+      el.className = "bubble bubble-user";
+      el.textContent = m.text;
       this.root.appendChild(el);
     }
     this.root.scrollTop = this.root.scrollHeight;

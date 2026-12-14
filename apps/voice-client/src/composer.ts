@@ -1,3 +1,5 @@
+import { resolveChatModelId } from "@alfred/contracts";
+
 /** Chat-layout composer: type, dictate-into-box, send on return. */
 export class Composer {
   private typedPrefix = "";
@@ -58,6 +60,11 @@ export class Composer {
     this.dictated = "";
     this.autosize();
     return text;
+  }
+
+  get modelId(): string {
+    const select = this.form.querySelector<HTMLSelectElement>("#chat-model");
+    return resolveChatModelId(select?.value);
   }
 
   reset(): void {

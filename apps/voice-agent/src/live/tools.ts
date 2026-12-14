@@ -10,9 +10,19 @@ import {
   type ExpressionEvent,
   type TaskCategory,
 } from "@alfred/contracts";
-import { resolveReminderMatch } from "@alfred/core";
+import {
+  buildRubricFromToolArgs,
+  resolveReminderMatch,
+  type NvcHeat,
+  type NvcMode,
+  type NvcRubricDisplay,
+} from "@alfred/core";
 import { z } from "zod";
 import type { AlfredBrain } from "../brain.js";
+import { saveNvcPracticeFeedback } from "../nvc-save.js";
+
+const COMPANION_BRIEFING_REFUSAL =
+  "This call is from FitnessAlly or Helmsman. Do not give the daily briefing or news headlines. Continue with what they asked.";
 
 export type ExpressionPublisher = (event: ExpressionEvent) => void;
 
@@ -22,6 +32,16 @@ export function createAlfredLiveTools(
     publishExpression?: ExpressionPublisher;
     /** Show the structured briefing/headline card instead of word-by-word captions. */
     showStructuredCaption?: (speech: string, display: BriefingDisplay) => void;
+    /** Active NVC practice config (mode/heat/topic) for feedback persistence. */
+    getNvcPractice?: () => { mode: NvcMode; heat: NvcHeat; topic: string } | null;
+    /** Clear practice after feedback is saved. */
+    clearNvcPractice?: () => void;
+    /** Show the NVC rubric card on Talk. */
+    showNvcRubric?: (speech: string, display: NvcRubricDisplay) => void;
+    /** Live sidebar: what Alfred is doing right now, plus a memory to light on the graph. */
+    onActivity?: (event: { text: string; memory?: { label: string; kind: "search" | "add" } }) => void;
+    /** FitnessAlly and Helmsman calls. Briefing and headlines stay off. */
+    sessionPolicy?: { companion: boolean };
   } = {},
 ) {
   const tools = {
@@ -31,14 +51,19 @@ export function createAlfredLiveTools(
         "Call this when the user asks about something they told you before, someone they know, or material they ingested.",
       parameters: z.object({
         query: z.string().describe("Keywords or natural-language question to search memory with"),
-        limit: z.number().min(1).max(12).optional().describe("Max results (default 8)"),
+        limit: z.number().min(1).max(16).optional().describe("Max results (default 16)"),
       }),
       execute: async ({ query, limit }) => {
+        opts.onActivity?.({
+          text: `Searching memory for “${query.trim()}”`,
+          memory: { label: query.trim(), kind: "search" },
+        });
         const result = await brain.memory.retrieve({
           text: query,
           profileId: brain.profileId,
           sessionId: brain.sessionId,
-          limit: limit ?? 8,
+          limit: limit ?? 16,
+          memoryScope: (await import("../memory-scope.js")).getVoiceMemoryScope(),
         });
         if (!result.items.length) {
           return "No matching long-term memory found. Ask for a sharper name or keyword.";
@@ -50,6 +75,67 @@ export function createAlfredLiveTools(
               `${m.relevance !== undefined ? `, relevance=${m.relevance}` : ""}) ${m.content}`,
           )
           .join("\n");
+      },
+    }),
+
+    submit_nvc_feedback: llm.tool({
+      description:
+        "End an NVC practice session: save dated feedback to memory, show the on-screen rubric, and return confirmation. Call exactly once when practice ends (button or natural wrap-up). Then speak a short debrief matching the summary.",
+      parameters: z.object({
+        overall: z.number().min(1).max(5),
+        summary: z.string().describe("Short spoken-friendly overall summary"),
+        observation: z.number().min(1).max(5),
+        observationNote: z.string(),
+        feeling: z.number().min(1).max(5),
+        feelingNote: z.string(),
+        need: z.number().min(1).max(5),
+        needNote: z.string(),
+        request: z.number().min(1).max(5),
+        requestNote: z.string(),
+        empathy: z.number().min(1).max(5),
+        empathyNote: z.string(),
+        jackalAwareness: z.number().min(1).max(5),
+        jackalAwarenessNote: z.string(),
+        coachNotes: z.string().optional(),
+        topic: z.string().optional(),
+      }),
+      execute: async (args) => {
+        const active = opts.getNvcPractice?.() ?? null;
+        if (active?.mode === "live") {
+          return "NVC Live does not score. Stay quiet unless Devon taps Help.";
+        }
+        const mode = active?.mode === "coach-demo" ? "coach-demo" : "me-practice";
+        const heat = active?.heat ?? "mild";
+        const topic = (args.topic?.trim() || active?.topic || "").trim() || "session";
+        const rubric = buildRubricFromToolArgs({
+          mode,
+          heat,
+          topic,
+          overall: args.overall,
+          summary: args.summary,
+          observation: args.observation,
+          observationNote: args.observationNote,
+          feeling: args.feeling,
+          feelingNote: args.feelingNote,
+          need: args.need,
+          needNote: args.needNote,
+          request: args.request,
+          requestNote: args.requestNote,
+          empathy: args.empathy,
+          empathyNote: args.empathyNote,
+          jackalAwareness: args.jackalAwareness,
+          jackalAwarenessNote: args.jackalAwarenessNote,
+          coachNotes: args.coachNotes,
+        });
+        try {
+          const saved = await saveNvcPracticeFeedback(brain, rubric);
+          opts.showNvcRubric?.(args.summary, { ...rubric, markdown: saved.markdown });
+          opts.clearNvcPractice?.();
+          return `Saved NVC feedback as ${saved.filename}. Speak a short debrief now; the rubric is on screen.`;
+        } catch (err) {
+          console.error("[voice:live] submit_nvc_feedback failed:", err);
+          return "Could not save NVC feedback just now. Still speak a short honest debrief.";
+        }
       },
     }),
 
@@ -104,6 +190,11 @@ export function createAlfredLiveTools(
         if (!entities.length && !assertions.length && !notes.length) {
           return "I need something concrete to remember.";
         }
+        const remembered = entities[0]?.name || assertions[0]?.objectName || notes[0] || "";
+        opts.onActivity?.({
+          text: remembered ? `Remembering ${remembered}` : "Remembering",
+          memory: remembered ? { label: remembered, kind: "add" } : undefined,
+        });
         try {
           const result = await brain.structuredMemory.remember({ entities, assertions, notes });
           const parts: string[] = [];
@@ -211,6 +302,7 @@ export function createAlfredLiveTools(
         "Fetch today's top news headlines from the user's briefing sources. Call for 'what's in the news', 'any headlines', etc. Do not invent headlines.",
       parameters: z.object({}),
       execute: async () => {
+        if (opts.sessionPolicy?.companion) return COMPANION_BRIEFING_REFUSAL;
         try {
           const result = await brain.news.getHeadlines();
           opts.showStructuredCaption?.(result.speech, formatNewsForDisplay(result.headlines));
@@ -232,6 +324,7 @@ export function createAlfredLiveTools(
         title: z.string().optional(),
       }),
       execute: async ({ index, match, url, title }) => {
+        if (opts.sessionPolicy?.companion) return COMPANION_BRIEFING_REFUSAL;
         try {
           return await brain.news.summarizeArticle({
             index,
@@ -416,9 +509,32 @@ export function createAlfredLiveTools(
 
     get_fitness_plan: llm.tool({
       description:
-        "Read today's FitnessAlly meals and workouts. Call when the user asks what they are eating or training today. Do not invent meals or workouts.",
+        "Read the whole FitnessAlly day. Call for a general question about today's plan. For one workout, one meal, or the pills still due, use get_fitness_workout, get_fitness_meal, or get_fitness_medicine.",
       parameters: z.object({}),
       execute: async () => brain.fitness.planSpeech(),
+    }),
+
+    get_fitness_workout: llm.tool({
+      description:
+        "Say the workout scheduled today. Call when the user asks what workout they are doing or what they are training. Do not invent a workout.",
+      parameters: z.object({}),
+      execute: async () => brain.fitness.workoutSpeech(),
+    }),
+
+    get_fitness_meal: llm.tool({
+      description:
+        "Say one meal from today's plan. Call for breakfast, lunch, dinner, or a snack. Do not invent a meal.",
+      parameters: z.object({
+        meal: z.enum(["breakfast", "lunch", "dinner", "snack"]),
+      }),
+      execute: async ({ meal }) => brain.fitness.mealSpeech(meal),
+    }),
+
+    get_fitness_medicine: llm.tool({
+      description:
+        "Say which pills and supplements are still due today. Call for 'what pills do I need to take', 'what supplements do I need to take', and 'what is still untaken'. Do not invent products.",
+      parameters: z.object({}),
+      execute: async () => brain.fitness.medicineSpeech(),
     }),
 
     get_fitness_focus: llm.tool({
@@ -428,9 +544,23 @@ export function createAlfredLiveTools(
       execute: async () => brain.fitness.focusSpeech(),
     }),
 
+    get_finance_plan: llm.tool({
+      description:
+        "Read today's Helmsman bills, card minimums, debts, and payoff plan. Call when the user asks what is due or how to pay balances down. Pay minimums, then extra to the highest APR. Do not invent balances.",
+      parameters: z.object({}),
+      execute: async () => brain.finance.planSpeech(),
+    }),
+
+    get_finance_focus: llm.tool({
+      description:
+        "Read the Helmsman charge, account, debt, budget, or payoff on screen. Answer from the card. Do not ask which charge when a card is present. To look a charge up on the web, call delegate_task with category browser and the merchant, amount, and date from the card.",
+      parameters: z.object({}),
+      execute: async () => brain.finance.focusSpeech(),
+    }),
+
     log_medicine: llm.tool({
       description:
-        "Update today's medicine and supplement checklist. Call when the user took their pills or supplements, took everything except one, undid one, or asks what is still untaken. Do not invent products. If the result says a name is ambiguous, ask which one.",
+        "Update today's medicine and supplement checklist. Call when the user says they took their pills or supplements, took everything except one, or undid one. Do not call this to answer what they still need to take; use get_fitness_medicine for that. Do not invent products. If the result says a name is ambiguous, ask which one.",
       parameters: z.object({
         mode: z.enum(["only", "all", "except", "undo", "status"]),
         period: z.enum(["morning", "midday", "evening"]).optional(),
@@ -446,6 +576,24 @@ export function createAlfredLiveTools(
       },
     }),
 
+    invalidate_briefing_cache: llm.tool({
+      description:
+        "Clear today's daily briefing cache so the next briefing rebuilds from live sources. " +
+        "Call when the user asks to invalidate, clear, flush, bust, or refresh the briefing cache. " +
+        "Do not play the briefing unless they also asked for it.",
+      parameters: z.object({}),
+      execute: async () => {
+        if (opts.sessionPolicy?.companion) return COMPANION_BRIEFING_REFUSAL;
+        try {
+          await brain.briefing.invalidateTodayCache();
+          return "I've cleared today's daily briefing cache. The next briefing will rebuild from live sources.";
+        } catch (err) {
+          console.error("[voice:live] invalidate_briefing_cache failed:", err);
+          return "I couldn't clear the briefing cache just now.";
+        }
+      },
+    }),
+
     play_daily_briefing: llm.tool({
       description:
         "Generate and return today's daily briefing speech when the user asks for the briefing or affirms a soft offer (e.g. 'brief me', 'yes', 'go ahead' after being offered the briefing).",
@@ -456,6 +604,8 @@ export function createAlfredLiveTools(
           .describe("The user utterance that triggered the briefing, if available"),
       }),
       execute: async ({ userText }) => {
+        if (opts.sessionPolicy?.companion) return COMPANION_BRIEFING_REFUSAL;
+        opts.onActivity?.({ text: "Running the daily briefing" });
         try {
           const decision = await brain.briefing.handleUserTurn(
             userText?.trim() || "brief me",
@@ -493,6 +643,7 @@ export function createAlfredLiveTools(
         "Call when the user declines a soft offer for the daily briefing (e.g. 'not now', 'no thanks').",
       parameters: z.object({}),
       execute: async () => {
+        if (opts.sessionPolicy?.companion) return COMPANION_BRIEFING_REFUSAL;
         await brain.briefing.markDeclined();
         return brain.briefing.declineAck;
       },
@@ -560,7 +711,7 @@ export function createAlfredLiveTools(
 
     delegate_task: llm.tool({
       description:
-        "Delegate an external action. Use category calendar to read or change calendars on this Mac. Put the user's own wording in the task, including the clock time and calendar name, and call again when they answer a question about either. Other categories cover ingest, coding, email, and browser work.",
+        "Delegate an external action. Use category calendar to read or change calendars on this Mac. Put the user's own wording in the task, including the clock time and calendar name, and call again when they answer a question about either. Other categories cover ingest, coding, email, and browser work. Do not use research for deep look-ups the user asked to hear later — acknowledge those; the host starts them separately.",
       parameters: z.object({
         category: z.enum([
           "email",
@@ -579,6 +730,12 @@ export function createAlfredLiveTools(
       execute: async ({ category, taskDescription }) => {
         const description = taskDescription.trim();
         if (!description) return "Need a task description to delegate.";
+        if (category === "research") {
+          return (
+            "Background research is started by the host, not this tool. " +
+            "Acknowledge that you will look into it and keep talking. Do not invent findings."
+          );
+        }
         try {
           const result = await brain.agents.delegate({
             correlationId: createId("corr"),

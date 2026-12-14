@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { extractPdfText, extractPlainText, kindFromFilename, rtfToPlainText } from "./text-extract.js";
+import {
+  extractPdfText,
+  extractPlainText,
+  isDocumentFileKind,
+  kindFromFilename,
+  kindFromFilenameAndBytes,
+  rtfToPlainText,
+} from "./text-extract.js";
 
 describe("text-extract", () => {
   it("passes through markdown", () => {
@@ -7,6 +14,18 @@ describe("text-extract", () => {
     const { text, kind } = extractPlainText(Buffer.from(md), "note.md");
     expect(kind).toBe("md");
     expect(text).toBe(md);
+  });
+
+  it("classifies RTFD packages", () => {
+    expect(kindFromFilename("clipping.rtfd")).toBe("rtfd");
+    expect(kindFromFilename("clipping.rtfd/TXT.rtf")).toBe("rtfd");
+    expect(kindFromFilename("Non-Violent-Communication.rtfd.zip")).toBe("rtfd");
+    expect(kindFromFilename("Non-Violent-Communication.rtf.rtfd.zip")).toBe("rtfd");
+  });
+
+  it("sniffs RTF bytes when the filename has no extension", () => {
+    expect(kindFromFilenameAndBytes("blob", Buffer.from("{\\rtf1\\ansi Hello}"))).toBe("rtf");
+    expect(kindFromFilenameAndBytes("blob", Buffer.from("not rtf"))).toBe("unknown");
   });
 
   it("strips simple RTF", () => {
@@ -23,6 +42,19 @@ describe("text-extract", () => {
   it("sends photos to Photo ingest mode", () => {
     expect(kindFromFilename("receipt.jpg")).toBe("image");
     expect(() => extractPlainText(Buffer.from("x"), "photo.png")).toThrow(/Photo ingest/);
+  });
+
+  it("classifies EPUBs as document ingest", () => {
+    expect(kindFromFilename("book.epub")).toBe("epub");
+    expect(() => extractPlainText(Buffer.from("PK"), "book.epub")).toThrow(/Document ingest/);
+  });
+
+  it("treats markdown, text, and RTF as document-mode files", () => {
+    expect(isDocumentFileKind("md")).toBe(true);
+    expect(isDocumentFileKind("txt")).toBe(true);
+    expect(isDocumentFileKind("rtf")).toBe(true);
+    expect(isDocumentFileKind("rtfd")).toBe(true);
+    expect(isDocumentFileKind("json")).toBe(false);
   });
 
   it("classifies PDFs and keeps them off the knowledge-export path", () => {

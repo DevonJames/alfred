@@ -30,6 +30,9 @@ export interface GraphReportView {
   from?: string;
   to?: string;
   date?: string;
+  added?: string;
+  addedFrom?: string;
+  addedTo?: string;
 }
 
 export interface GraphReportMemory {
@@ -180,6 +183,7 @@ function viewScopeLine(view: GraphReportView, count: number, generatedAt: string
     view.from?.trim() ? `from “${view.from.trim()}”` : "",
     view.to?.trim() ? `to “${view.to.trim()}”` : "",
     view.date?.trim() ? `date “${view.date.trim()}”` : "",
+    view.added?.trim() ? `added ${view.added.trim()}` : "",
   ].filter(Boolean);
   const when = generatedAt.slice(0, 10);
   const lens = bits.length ? ` Graph view ${bits.join(" · ")}.` : "";
@@ -229,6 +233,20 @@ async function completeChat(opts: {
 }
 
 async function llmComplete(system: string, user: string): Promise<string | undefined> {
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      temperature: 0.2,
+      maxTokens: GRAPH_REPORT_MAX_OUTPUT_TOKENS,
+    });
+    if (local !== undefined) return local;
+  } catch {
+    return undefined;
+  }
   const openai = process.env.OPENAI_API_KEY?.trim();
   const grok = process.env.GROK_API_KEY?.trim() || process.env.XAI_API_KEY?.trim();
   const openaiModel =

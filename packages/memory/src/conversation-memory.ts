@@ -2003,6 +2003,7 @@ export async function writeConversationalMemory(
           assertionType: "explicit",
           confidence: 0.9,
           visibility: "private",
+          scope: "personal",
         },
         learnedAt: now,
         provenance: {
@@ -2072,7 +2073,7 @@ export async function writeConversationalMemory(
         observedAt: now,
         schemaType: SCHEMA_ORG.CreativeWork,
         schema: { "@type": "CreativeWork", name: trimmed.slice(0, 80), text: trimmed },
-        alfred: { visibility: "private", confidence: 0.85, assertionType: "explicit" },
+        alfred: { visibility: "private", confidence: 0.85, assertionType: "explicit", scope: "personal" },
         learnedAt: now,
         provenance: {
           sourceType: "conversation_extraction",
@@ -2283,6 +2284,7 @@ async function upsertNamedEntity(
         confidence: 0.9,
         confidenceLabel: "confirmed",
         visibility: "private",
+        scope: "personal",
       },
       learnedAt: now,
       provenance: {

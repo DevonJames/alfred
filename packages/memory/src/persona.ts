@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { PersonaContext } from "@alfred/contracts";
-import { resolveRepoRoot } from "./local-provider.js";
+import { alfredDataRoot } from "./local-provider.js";
 import {
   DEFAULT_IDENTITY_MD,
   DEFAULT_SOUL_MD,
@@ -26,7 +26,7 @@ const MAX_CHARS_USER = USER_MD_MAX_CHARS;
 export function defaultPersonaDir(profileId: string): string {
   const fromEnv = process.env.ALFRED_PERSONA_DIR;
   if (fromEnv && fromEnv.trim()) return path.resolve(fromEnv);
-  return path.join(resolveRepoRoot(), "data", "persona", profileId);
+  return path.join(alfredDataRoot(), "persona", profileId);
 }
 
 /**

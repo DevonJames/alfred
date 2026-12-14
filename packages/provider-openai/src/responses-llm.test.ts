@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { classifyOpenAiFailure, mapResponsesEvent, resolvePreset } from "./responses-llm.js";
+import {
+  classifyOpenAiFailure,
+  mapResponsesEvent,
+  resolvePreset,
+  resolveRequestModel,
+} from "./responses-llm.js";
 
 describe("classifyOpenAiFailure", () => {
   it("maps credit exhaustion to unavailable (failover-eligible)", () => {
@@ -22,6 +27,11 @@ describe("OpenAI Responses adapter helpers", () => {
       model: "gpt-5.6-terra",
       effort: "low",
     });
+  });
+
+  it("honors an OpenAI chat-catalog model id", () => {
+    expect(resolveRequestModel({ model: "gpt-5.6-sol" }).model).toBe("gpt-5.6-sol");
+    expect(resolveRequestModel({ model: "grok-4.6" }).model).toBe("gpt-5.6-terra");
   });
 
   it("maps function call items to tool_call chunks", () => {

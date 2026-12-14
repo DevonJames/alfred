@@ -93,10 +93,26 @@ export async function researchNewsWithOpenAiWebSearch(opts: {
   apiKey?: string;
   model?: string;
 }): Promise<string | null> {
-  const apiKey = (opts.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
-  if (!apiKey) return null;
   const title = opts.title.trim();
   if (!title) return null;
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        {
+          role: "system",
+          content: "Summarize this news story from the headline. You have no web search. Say when you are unsure. Plain text.",
+        },
+        { role: "user", content: `${title}${opts.url ? `\n${opts.url}` : ""}` },
+      ],
+      timeoutMs: 55_000,
+    });
+    if (local !== undefined) return local;
+  } catch {
+    return null;
+  }
+  const apiKey = (opts.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
+  if (!apiKey) return null;
 
   const model =
     opts.model?.trim() ||

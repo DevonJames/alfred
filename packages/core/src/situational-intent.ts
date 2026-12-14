@@ -1,3 +1,5 @@
+import { isChatUtterance } from "./lookup-gate.js";
+
 export type SituationalIntent =
   | {
       tool: "earthquakes";
@@ -43,7 +45,7 @@ export function looksLikeSituationalTask(text: string): boolean {
  */
 export function parseSituationalIntent(text: string): SituationalIntent | null {
   const raw = text.trim();
-  if (!raw || TALKING_ABOUT_TOOL.test(raw)) return null;
+  if (!raw || isChatUtterance(raw) || TALKING_ABOUT_TOOL.test(raw)) return null;
 
   const earthquakes = parseEarthquakes(raw);
   if (earthquakes) return earthquakes;
@@ -91,9 +93,11 @@ function parseWeatherAlerts(text: string): SituationalIntent | null {
     /\b(severe\s+weather|weather\s+(?:warnings?|alerts?|advisories|advisory|watches|watch)|tornado(?:\s+(?:warning|watch))?|thunderstorm\s+warning|flash\s+flood|flood\s+(?:warning|watch|advisory)|winter\s+storm|heat\s+advisory|hurricane\s+(?:warning|watch)|coastal\s+flood)\b/i.test(
       text,
     );
+  // "warning signs" + "here" in a personal plan is not an NWS ask.
   const generic =
+    !/\bwarning\s+signs?\b/i.test(text) &&
     /\b(warnings?|alerts?|advisories)\b/i.test(text) &&
-    /\b(active|today|near|around|home|here)\b/i.test(text);
+    /\b(active|issued)\b/i.test(text);
   if (!hazard && !generic) return null;
   const location = extractPlace(text);
   return { tool: "weather_alerts", ...(location ? { location } : {}) };
@@ -192,9 +196,10 @@ function extractPlace(text: string): string | undefined {
   if (zip?.[1]) return zip[1];
   if (HOME.test(text)) return undefined;
 
-  const named = text.match(
-    /\b(?:in|near|around|outside|for|shook|hit)\s+([A-Za-z][A-Za-z0-9.\s'-]{1,48}?)(?:\s*[?.!,]|$)/i,
-  );
+  const named =
+    text.match(
+      /\b(?:in|near|around|outside|shook|hit)\s+([A-Za-z][A-Za-z0-9.\s'-]{1,48}?)(?:\s*[?.!,]|$)/i,
+    ) ?? text.match(/\bfor\s+([A-Z][A-Za-z0-9.\s'-]{1,40}?)(?:\s*[?.!,]|$)/);
   if (!named?.[1]) return undefined;
   let place = named[1]
     .replace(

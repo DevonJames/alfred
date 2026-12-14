@@ -19,7 +19,7 @@ describe("handleLiveControlPayload", () => {
         handlers,
       ),
     ).toBe(true);
-    expect(onText).toHaveBeenCalledWith("hello");
+    expect(onText).toHaveBeenCalledWith("hello", undefined);
 
     expect(
       handleLiveControlPayload(
@@ -37,6 +37,20 @@ describe("handleLiveControlPayload", () => {
       ),
     ).toBe(false);
     expect(onText).toHaveBeenCalledTimes(1);
+
+    handleLiveControlPayload(
+      encode({
+        v: 1,
+        channel: "alfred.control",
+        type: "text",
+        text: "what did he mean by that",
+        speak: true,
+        context: "The margin is twelve percent.",
+      }),
+      "alfred.control",
+      handlers,
+    );
+    expect(onText).toHaveBeenLastCalledWith("what did he mean by that", "The margin is twelve percent.");
   });
 
   it("routes stop and mute", () => {
@@ -57,6 +71,16 @@ describe("handleLiveControlPayload", () => {
     const onText = vi.fn();
     expect(applyLiveUiCommand({ type: "layout", layout: "chat" }, { onText })).toBe(false);
     expect(applyLiveUiCommand({ type: "dictate", active: true }, { onText })).toBe(false);
+    expect(onText).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges a model selection", () => {
+    const onText = vi.fn();
+    const onModel = vi.fn();
+    expect(applyLiveUiCommand({ type: "model", modelId: "gpt-5.6-sol" }, { onText, onModel })).toBe(
+      true,
+    );
+    expect(onModel).toHaveBeenCalledWith("gpt-5.6-sol");
     expect(onText).not.toHaveBeenCalled();
   });
 });

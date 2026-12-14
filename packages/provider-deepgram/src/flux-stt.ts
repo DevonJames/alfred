@@ -235,9 +235,12 @@ export function mapFluxMessage(msg: Record<string, unknown>): SttTurnEvent[] {
     return [
       {
         type: "error",
-        error: String(msg.message ?? msg.error ?? "deepgram error"),
+        error: fluxErrorText(msg),
         failureClass: "upstream_5xx",
-        metadata: { rawType: envelopeType },
+        metadata: {
+          rawType: envelopeType,
+          ...(typeof msg.code === "string" ? { code: msg.code } : {}),
+        },
       },
     ];
   }
@@ -316,6 +319,17 @@ function mapTurnInfoEvent(
       }
       return [];
   }
+}
+
+function fluxErrorText(msg: Record<string, unknown>): string {
+  const code = typeof msg.code === "string" ? msg.code.trim() : "";
+  const description =
+    (typeof msg.description === "string" && msg.description.trim()) ||
+    (typeof msg.message === "string" && msg.message.trim()) ||
+    (typeof msg.error === "string" && msg.error.trim()) ||
+    "";
+  if (code && description) return `${code}: ${description}`;
+  return code || description || "deepgram error";
 }
 
 function extractChannelAlt(msg: Record<string, unknown>): string | undefined {

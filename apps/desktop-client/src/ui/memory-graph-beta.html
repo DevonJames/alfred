@@ -28,6 +28,14 @@
       * {
         box-sizing: border-box;
       }
+      html.embed .chrome {
+        display: none;
+      }
+      html.embed,
+      html.embed body,
+      html.embed #stage {
+        background: #05080f;
+      }
       html,
       body {
         margin: 0;
@@ -123,7 +131,8 @@
       .controls label:first-child {
         margin-top: 0;
       }
-      .controls input[type="search"] {
+      .controls input[type="search"],
+      .controls input[type="date"] {
         width: 100%;
         padding: 0.45rem 0.6rem;
         border-radius: 8px;
@@ -132,8 +141,10 @@
         color: var(--ink);
         font: inherit;
         font-size: 0.9rem;
+        color-scheme: dark;
       }
-      .controls input[type="search"]:focus {
+      .controls input[type="search"]:focus,
+      .controls input[type="date"]:focus {
         outline: none;
         border-color: var(--amber);
       }
@@ -148,6 +159,38 @@
       }
       .bridge-hint.miss {
         color: var(--coral);
+      }
+      .added-dates {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.4rem;
+      }
+      .added-dates label {
+        margin: 0 0 0.25rem;
+        font-size: 0.62rem;
+      }
+      .added-modes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+        margin-top: 0.4rem;
+      }
+      .added-modes button {
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 0.72rem;
+        padding: 0.22rem 0.5rem;
+        cursor: pointer;
+      }
+      .added-modes button.on {
+        color: var(--sage);
+        border-color: currentColor;
+      }
+      .added-modes[data-locked="1"] {
+        opacity: 0.45;
+        pointer-events: none;
       }
 
       .filters {
@@ -188,6 +231,14 @@
       }
       .filters button[data-type="Artifact"].on {
         background: #8a7e6a;
+      }
+      .obs-filters {
+        margin-top: 0.15rem;
+      }
+      .obs-filters button.on {
+        background: #3a9bb0;
+        color: #071014;
+        border-color: transparent;
       }
 
       .layout-mode {
@@ -397,16 +448,61 @@
         object-fit: contain;
         background: #0a0d0b;
       }
+      .note-pane {
+        display: grid;
+        gap: 0.65rem;
+        margin: 0 0 0.85rem;
+      }
+      .note-pane .note-summary,
+      .note-pane .note-takeaways {
+        margin: 0;
+        font-size: 0.88rem;
+        line-height: 1.45;
+      }
+      .note-pane .note-takeaways {
+        padding-left: 1.1rem;
+      }
+      .note-stills {
+        display: grid;
+        gap: 0.65rem;
+        margin: 0 0 0.85rem;
+      }
+      .note-stills figure {
+        margin: 0;
+        display: grid;
+        gap: 0.3rem;
+      }
+      .note-stills img,
+      .note-stills video {
+        display: block;
+        width: 100%;
+        max-height: 16rem;
+        object-fit: contain;
+        background: #0a0d0b;
+        border: 1px solid var(--line);
+      }
+      .note-stills figcaption {
+        color: var(--muted);
+        font-size: 0.7rem;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+      }
       .detail-file {
         margin: 0 0 0.55rem;
         border: 1px solid var(--line);
         background: #0a0d0b;
         overflow: hidden;
       }
-      .detail-file audio {
+      .detail-file audio,
+      .detail-file video {
         display: block;
         width: 100%;
         padding: 0.65rem;
+      }
+      .detail-file video {
+        max-height: 16rem;
+        background: #111;
+        padding: 0;
       }
       .detail-file-open {
         display: inline-block;
@@ -837,19 +933,50 @@
           autocomplete="off"
         />
         <p class="bridge-hint" id="date-hint">Month names and numbers match the same dates.</p>
+        <label>Added</label>
+        <div class="added-dates">
+          <div>
+            <label for="qAddedFrom">Start</label>
+            <input id="qAddedFrom" type="date" />
+          </div>
+          <div>
+            <label for="qAddedTo">End</label>
+            <input id="qAddedTo" type="date" />
+          </div>
+        </div>
+        <div class="added-modes" id="added-modes">
+          <button type="button" class="on" data-added-mode="day">This day</button>
+          <button type="button" data-added-mode="from">From here</button>
+          <button type="button" data-added-mode="until">Until here</button>
+        </div>
+        <p class="bridge-hint" id="added-hint">
+          One date = that day. Both dates = the range. From / Until open that side.
+          Nodes without an added date stay hidden.
+        </p>
         <label>Show types</label>
         <div class="filters" id="filters">
           <button type="button" class="on" data-type="Entity">Entity</button>
           <button type="button" data-type="Organization">Organization</button>
-          <button type="button" data-type="Episode">Episode</button>
+          <button type="button" class="on" data-type="Episode">Episode</button>
           <button type="button" class="on" data-type="Assertion">Assertion</button>
           <button type="button" data-type="Observation">Observation</button>
           <button type="button" data-type="Artifact">Artifact</button>
+        </div>
+        <label>Observations</label>
+        <div class="filters obs-filters" id="obs-filters">
+          <button type="button" class="on" data-obs="takeaway">Takeaways</button>
+          <button type="button" data-obs="transcript">Transcripts</button>
+          <button type="button" class="on" data-obs="summary">Summaries</button>
+          <button type="button" class="on" data-obs="action">Actions</button>
+          <button type="button" class="on" data-obs="question">Questions</button>
+          <button type="button" class="on" data-obs="photo">Photos</button>
+          <button type="button" class="on" data-obs="other">Other</button>
         </div>
         <div class="row-actions">
           <button type="button" id="btn-reload">Reload</button>
           <button type="button" class="ghost" id="btn-rebuild">Rebuild index</button>
           <button type="button" class="ghost" id="btn-clean">Clean Index</button>
+          <button type="button" class="ghost" id="btn-analyze-edges">Analyze and Create Edges</button>
           <button type="button" class="ghost" id="btn-reset">Reset view</button>
           <button type="button" class="ghost" id="btn-rebuild-embeddings" hidden>
             Rebuild embeddings
@@ -930,6 +1057,7 @@
     <script src="/memory/graph-beta/vendor/LuminosityHighPassShader.js"></script>
     <script src="/memory/graph-beta/vendor/UnrealBloomPass.js"></script>
     <script src="/memory/graph-beta/vendor/3d-force-graph.min.js"></script>
+    <script src="/memory/graph-beta/sphere-layout.js" defer></script>
     <script src="/memory/graph-beta/app.js" defer></script>
   </body>
 </html>

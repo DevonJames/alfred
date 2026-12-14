@@ -1,3 +1,5 @@
+import { isChatUtterance } from "./lookup-gate.js";
+
 export type WeatherIntent = {
   /** Named city/place/zip when the user asked about somewhere else. Omit for home. */
   location?: string;
@@ -26,7 +28,7 @@ export function looksLikeWeatherTask(text: string): boolean {
  */
 export function parseWeatherIntent(text: string): WeatherIntent | null {
   const raw = text.trim();
-  if (!raw || TALKING_ABOUT_TOOL.test(raw)) return null;
+  if (!raw || isChatUtterance(raw) || TALKING_ABOUT_TOOL.test(raw)) return null;
   if (!WEATHER_NOUN.test(raw)) return null;
   // Alerts and space weather are separate lookups. "Severe weather" and
   // "space weather" both contain the word weather.

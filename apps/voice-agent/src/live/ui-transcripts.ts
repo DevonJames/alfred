@@ -11,11 +11,14 @@ import { isTimedString, type TimedString } from "@livekit/agents";
 
 export type UiTranscriptPublisher = {
   publishUser(text: string, kind: "partial" | "final"): void;
-  beginCaption(text?: string, opts?: { layout?: "briefing"; display?: unknown }): void;
+  beginCaption(text?: string, opts?: { layout?: "briefing" | "nvc-rubric"; display?: unknown }): void;
   revealCaption(text: string): void;
   endCaption(reason?: string): void;
   resetAssistant(): void;
   publishExpression(event: ExpressionEvent): void;
+  /** Talk HUD: Jev started or finished a background research job. */
+  publishResearch(active: boolean): void;
+  publishActivity(text: string, memory?: { label: string; kind: "search" | "add" }): void;
   /** Drop a structured card hold so the next spoken turn can caption normally. */
   releaseStructured(): void;
   /** Tee an agent transcription stream: pass-through chunks + parallel HUD updates. */
@@ -40,7 +43,7 @@ export function createRoomUiTranscriptPublisher(getRoom: () => Room | undefined)
   let structuredHold = false;
 
   const publish = (
-    channel: "alfred.caption" | "alfred.user" | typeof EXPRESSION_TOPIC,
+    channel: "alfred.caption" | "alfred.user" | "alfred.research" | "alfred.activity" | typeof EXPRESSION_TOPIC,
     event: Record<string, unknown>,
   ) => {
     const room = getRoom();
@@ -85,7 +88,9 @@ export function createRoomUiTranscriptPublisher(getRoom: () => Room | undefined)
     },
 
     beginCaption(text = "", opts) {
-      const structured = opts?.layout === "briefing" && Boolean(opts.display);
+      const layout = opts?.layout;
+      const structured =
+        (layout === "briefing" || layout === "nvc-rubric") && Boolean(opts?.display);
       if (!structured && structuredHold) return;
       if (structured) structuredHold = true;
       captionStarted = true;
@@ -94,7 +99,7 @@ export function createRoomUiTranscriptPublisher(getRoom: () => Room | undefined)
       publish("alfred.caption", {
         type: "start",
         text,
-        ...(structured ? { layout: "briefing", display: opts?.display } : {}),
+        ...(structured ? { layout, display: opts?.display } : {}),
       });
     },
 
@@ -137,6 +142,16 @@ export function createRoomUiTranscriptPublisher(getRoom: () => Room | undefined)
 
     publishExpression(event) {
       publish(EXPRESSION_TOPIC, { ...event });
+    },
+
+    publishResearch(active) {
+      publish("alfred.research", { active });
+    },
+
+    publishActivity(text, memory) {
+      const line = text.trim();
+      if (!line) return;
+      publish("alfred.activity", { text: line, memory });
     },
 
     async *teeTranscription(text) {

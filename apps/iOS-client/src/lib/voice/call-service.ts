@@ -5,16 +5,19 @@
  * present. A static import crashes Expo Go / stale Dev Clients with
  * `NativeEventEmitter requires a non-null argument`.
  *
+ * Must call `setup()` (not just `setSettings`) before `startCall` — otherwise
+ * CXProvider is never created and lock-screen keep-alive is a no-op.
  * Must register `didReceiveStartCallAction` before `startCall` — otherwise
  * CallKit's native event queue can crash with a nil payload on iOS.
  */
-import { NativeModules, Platform } from "react-native";
+import { AppState, NativeModules, Platform } from "react-native";
 
 const CALL_UUID = "a1f7ed00-a1f7-4000-8000-00alfred0001";
 
 type CallKeepModule = typeof import("@livekit/react-native-callkeep");
 type RNCallKeepApi = CallKeepModule["default"];
 
+let setupPromise: Promise<boolean> | null = null;
 let setupDone = false;
 let callActive = false;
 let unavailable = false;
@@ -47,7 +50,7 @@ function loadCallKeep(): {
       default?: RNCallKeepApi;
     };
     const RNCallKeep = (mod.default ?? mod) as RNCallKeepApi;
-    if (!RNCallKeep?.setup && !(RNCallKeep as { setSettings?: unknown }).setSettings) {
+    if (!RNCallKeep?.setup) {
       unavailable = true;
       return null;
     }
@@ -63,15 +66,38 @@ function loadCallKeep(): {
   }
 }
 
-export function setupCallService(): void {
-  if (Platform.OS !== "ios" || setupDone || unavailable) return;
+function wireRtcAudioSession(
+  RNCallKeep: RNCallKeepApi,
+  kind: "didActivateAudioSession" | "didDeactivateAudioSession",
+  method: "audioSessionDidActivate" | "audioSessionDidDeactivate",
+): void {
+  RNCallKeep.addEventListener(kind, () => {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { RTCAudioSession } = require("@livekit/react-native-webrtc") as {
+        RTCAudioSession: {
+          audioSessionDidActivate: () => void;
+          audioSessionDidDeactivate: () => void;
+        };
+      };
+      RTCAudioSession[method]();
+    } catch {
+      /* ignore */
+    }
+  });
+}
 
-  const loaded = loadCallKeep();
-  if (!loaded) return;
+/** Initialize CXProvider. Safe to call repeatedly; returns false when CallKit is unavailable. */
+export async function setupCallService(): Promise<boolean> {
+  if (Platform.OS !== "ios" || unavailable) return false;
+  if (setupDone) return true;
+  if (setupPromise) return setupPromise;
 
-  const { RNCallKeep, AudioSessionCategoryOption, AudioSessionMode } = loaded;
+  setupPromise = (async () => {
+    const loaded = loadCallKeep();
+    if (!loaded) return false;
 
-  try {
+    const { RNCallKeep, AudioSessionCategoryOption, AudioSessionMode } = loaded;
     const options = {
       ios: {
         appName: "Alfred",
@@ -102,69 +128,57 @@ export function setupCallService(): void {
       },
     };
 
-    // LiveKit example uses setSettings; setup() also works but is async.
-    if (typeof RNCallKeep.setSettings === "function") {
-      RNCallKeep.setSettings(options);
-    } else {
-      void RNCallKeep.setup(options);
+    try {
+      // setup() creates CXProvider. setSettings alone only writes NSUserDefaults.
+      await RNCallKeep.setup(options);
+
+      // Required before startCall on iOS — marks the JS bridge ready for the
+      // CXStartCallAction event. Omitting this is a known native crash.
+      RNCallKeep.addEventListener("didReceiveStartCallAction", () => {});
+      RNCallKeep.addEventListener("didChangeAudioRoute", () => {});
+      RNCallKeep.addEventListener("answerCall", () => {});
+      wireRtcAudioSession(RNCallKeep, "didActivateAudioSession", "audioSessionDidActivate");
+      wireRtcAudioSession(RNCallKeep, "didDeactivateAudioSession", "audioSessionDidDeactivate");
+      RNCallKeep.addEventListener("endCall", () => {
+        callActive = false;
+        endHandler?.();
+      });
+      RNCallKeep.addEventListener("didPerformSetMutedCallAction", ({ muted }) => {
+        if (lastMuted === muted) return;
+        lastMuted = muted;
+        muteHandler?.(muted);
+      });
+
+      setupDone = true;
+      return true;
+    } catch (err) {
+      console.warn("[voice] CallKit setup failed", err);
+      unavailable = true;
+      setupDone = false;
+      return false;
+    } finally {
+      setupPromise = null;
     }
+  })();
 
-    // Required before startCall on iOS — marks the JS bridge ready for the
-    // CXStartCallAction event. Omitting this is a known native crash.
-    RNCallKeep.addEventListener("didReceiveStartCallAction", () => {});
-    RNCallKeep.addEventListener("didChangeAudioRoute", () => {});
-    RNCallKeep.addEventListener("answerCall", () => {});
-    RNCallKeep.addEventListener("didActivateAudioSession", () => {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { RTCAudioSession } = require("@livekit/react-native-webrtc") as {
-          RTCAudioSession: {
-            audioSessionDidActivate: () => void;
-            audioSessionDidDeactivate: () => void;
-          };
-        };
-        RTCAudioSession.audioSessionDidActivate();
-      } catch {
-        /* ignore */
-      }
-    });
-    RNCallKeep.addEventListener("didDeactivateAudioSession", () => {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { RTCAudioSession } = require("@livekit/react-native-webrtc") as {
-          RTCAudioSession: {
-            audioSessionDidActivate: () => void;
-            audioSessionDidDeactivate: () => void;
-          };
-        };
-        RTCAudioSession.audioSessionDidDeactivate();
-      } catch {
-        /* ignore */
-      }
-    });
-    RNCallKeep.addEventListener("endCall", () => {
-      callActive = false;
-      endHandler?.();
-    });
-    RNCallKeep.addEventListener("didPerformSetMutedCallAction", ({ muted }) => {
-      if (lastMuted === muted) return;
-      lastMuted = muted;
-      muteHandler?.(muted);
-    });
-
-    setupDone = true;
-  } catch {
-    unavailable = true;
-    setupDone = false;
-  }
+  return setupPromise;
 }
 
-/** Begin a CallKit “call” so iOS keeps WebRTC alive while locked. */
+/**
+ * Begin a CallKit “call” so iOS keeps WebRTC alive while locked / backgrounded.
+ * Must not run while the app is active: starting CallKit in the foreground
+ * crashes continuous mode on device builds.
+ */
 export async function startCallService(): Promise<void> {
   if (Platform.OS !== "ios" || unavailable) return;
-  setupCallService();
+  if (AppState.currentState === "active") return;
+  if (callActive) return;
+
+  const ready = await setupCallService();
+  if (!ready) return;
+
   const loaded = loadCallKeep();
-  if (!loaded || callActive || unavailable) return;
+  if (!loaded || unavailable) return;
 
   try {
     const { RNCallKeep } = loaded;
@@ -179,9 +193,9 @@ export async function startCallService(): Promise<void> {
       }
     }, 100);
     callActive = true;
-  } catch {
+  } catch (err) {
+    console.warn("[voice] CallKit startCall failed", err);
     callActive = false;
-    unavailable = true;
   }
 }
 
@@ -218,6 +232,10 @@ export function setCallServiceMuted(muted: boolean): void {
 
 export function isCallServiceActive(): boolean {
   return callActive;
+}
+
+export function isCallServiceAvailable(): boolean {
+  return Platform.OS === "ios" && !unavailable && NativeModules.RNCallKeep != null;
 }
 
 /** Permanently skip CallKit for this process (e.g. after a recovered failure). */

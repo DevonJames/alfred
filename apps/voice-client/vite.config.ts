@@ -80,6 +80,11 @@ const base = process.env.VOICE_CLIENT_BASE ?? "/";
 export default defineConfig({
   base,
   plugins: [tokenApiPlugin()],
+  resolve: {
+    alias: {
+      "@alfred/contracts": resolve(__dirname, "../../packages/contracts/src/index.ts"),
+    },
+  },
   server: {
     port: 5173,
     strictPort: true,

@@ -4,9 +4,12 @@ import { resolveRepoRoot } from "@alfred/memory";
 import {
   isFitnessItemStatus,
   isFitnessMealType,
+  isFitnessMedicinePeriod,
   fitnessPlanIsCurrent,
   type FitnessDayPlan,
   type FitnessMeal,
+  type FitnessMedicine,
+  type FitnessPractice,
   type FitnessWorkout,
 } from "./fitness.js";
 
@@ -14,6 +17,8 @@ const FOCUS_TTL_MS = 15 * 60 * 1000;
 const FOCUS_MAX_CHARS = 12_000;
 const MAX_MEALS = 12;
 const MAX_WORKOUTS = 8;
+const MAX_MEDICINE = 24;
+const MAX_PRACTICES = 8;
 
 export class FitnessStoreError extends Error {
   constructor(
@@ -101,12 +106,24 @@ export function parseDayPlan(body: unknown): FitnessDayPlan {
   }
   if (raw.meals.length > MAX_MEALS) throw new FitnessStoreError(400, `At most ${MAX_MEALS} meals`);
   if (raw.workouts.length > MAX_WORKOUTS) throw new FitnessStoreError(400, `At most ${MAX_WORKOUTS} workouts`);
+  if (raw.medicine != null && !Array.isArray(raw.medicine)) {
+    throw new FitnessStoreError(400, "medicine must be an array");
+  }
+  const medicine = Array.isArray(raw.medicine) ? raw.medicine : [];
+  if (medicine.length > MAX_MEDICINE) throw new FitnessStoreError(400, `At most ${MAX_MEDICINE} medicine items`);
+  if (raw.practices != null && !Array.isArray(raw.practices)) {
+    throw new FitnessStoreError(400, "practices must be an array");
+  }
+  const practices = Array.isArray(raw.practices) ? raw.practices : [];
+  if (practices.length > MAX_PRACTICES) throw new FitnessStoreError(400, `At most ${MAX_PRACTICES} practices`);
   return {
     date,
     timezone,
     asOf: new Date(asOf).toISOString(),
     meals: raw.meals.map(parseMeal),
     workouts: raw.workouts.map(parseWorkout),
+    medicine: medicine.map(parseMedicine),
+    practices: practices.map(parsePractice),
   };
 }
 
@@ -198,6 +215,49 @@ function parseMeal(value: unknown): FitnessMeal {
   const notes = cleanNotes(raw.notes);
   if (notes) meal.notes = notes;
   return meal;
+}
+
+function parsePractice(value: unknown): FitnessPractice {
+  if (!value || typeof value !== "object") throw new FitnessStoreError(400, "Each practice must be an object");
+  const raw = value as Record<string, unknown>;
+  const period = typeof raw.period === "string" ? raw.period : "";
+  const status = typeof raw.status === "string" ? raw.status : "";
+  const duration = typeof raw.durationMinutes === "number" ? raw.durationMinutes : Number(raw.durationMinutes);
+  if (!isFitnessMedicinePeriod(period)) throw new FitnessStoreError(400, "practice period is invalid");
+  if (!isFitnessItemStatus(status)) throw new FitnessStoreError(400, "practice status is invalid");
+  if (!Number.isFinite(duration) || duration < 1 || duration > 180) {
+    throw new FitnessStoreError(400, "practice durationMinutes must be between 1 and 180");
+  }
+  return {
+    id: cleanId(raw.id),
+    name: cleanName(raw.name),
+    period,
+    durationMinutes: Math.round(duration),
+    status,
+    ...(raw.next === true ? { next: true } : {}),
+  };
+}
+
+function parseMedicine(value: unknown): FitnessMedicine {
+  if (!value || typeof value !== "object") throw new FitnessStoreError(400, "Each medicine item must be an object");
+  const raw = value as Record<string, unknown>;
+  const period = typeof raw.period === "string" ? raw.period : "";
+  const status = typeof raw.status === "string" ? raw.status : "";
+  if (!isFitnessMedicinePeriod(period)) throw new FitnessStoreError(400, "medicine period is invalid");
+  if (!isFitnessItemStatus(status)) throw new FitnessStoreError(400, "medicine status is invalid");
+  const item: FitnessMedicine = { id: cleanId(raw.id), name: cleanName(raw.name), period, status };
+  const quantity = cleanShort(raw.quantity);
+  const instruction = cleanNotes(raw.instruction);
+  if (quantity) item.quantity = quantity;
+  if (instruction) item.instruction = instruction;
+  return item;
+}
+
+function cleanShort(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  return text.slice(0, 80);
 }
 
 function parseWorkout(value: unknown): FitnessWorkout {

@@ -11,12 +11,17 @@ import { create } from "zustand";
 import { isRelayUrl, useConnection } from "./connection";
 import {
   completeNoteUploadSession,
+  attachNoteAsides,
   createAudioNoteFromFile,
   createNoteUploadSession,
   getAudioNote,
   getNoteUploadSession,
   putNoteUploadChunk,
   uploadNotePhoto,
+  uploadNoteVideo,
+  createNoteVideoUpload,
+  putNoteVideoChunk,
+  completeNoteVideoUpload,
 } from "./desktop-api";
 import type { AudioNoteTemplate } from "./types";
 
@@ -29,6 +34,24 @@ export interface NoteStillInput {
   mimeType: string;
   offsetSeconds: number;
   capturedAt?: string;
+  sourceVideoId?: string;
+}
+
+export interface NoteVideoInput {
+  uri: string;
+  filename: string;
+  mimeType: string;
+  offsetSeconds: number;
+  durationSeconds: number;
+  audioFileOffsetSeconds: number;
+  capturedAt?: string;
+}
+
+export interface NoteAsideInput {
+  offsetSeconds: number;
+  audioFileOffsetSeconds: number;
+  durationSeconds: number;
+  transcript: string;
 }
 
 export interface NoteUploadInput {
@@ -38,9 +61,12 @@ export interface NoteUploadInput {
   title?: string;
   template?: AudioNoteTemplate;
   attendees?: string[];
+  projectId?: string;
   durationSeconds?: number;
   durationMode: "short" | "long";
   stills?: NoteStillInput[];
+  videos?: NoteVideoInput[];
+  asides?: NoteAsideInput[];
 }
 
 export interface NoteUploadProgress {
@@ -205,6 +231,75 @@ async function uploadStills(noteId: string, stills: NoteStillInput[] | undefined
   }
 }
 
+async function uploadOneVideo(noteId: string, video: NoteVideoInput): Promise<void> {
+  const byteLength = await fileSize(video.uri);
+  if (!shouldChunkNoteUpload(byteLength)) {
+    const data = await FileSystem.readAsStringAsync(video.uri, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+    await uploadNoteVideo(noteId, {
+      video: data,
+      filename: video.filename,
+      mimeType: video.mimeType,
+      offsetSeconds: video.offsetSeconds,
+      durationSeconds: video.durationSeconds,
+      audioFileOffsetSeconds: video.audioFileOffsetSeconds,
+      capturedAt: video.capturedAt,
+    });
+    return;
+  }
+
+  const created = await createNoteVideoUpload(noteId, {
+    filename: video.filename,
+    mimeType: video.mimeType,
+    byteLength,
+    offsetSeconds: video.offsetSeconds,
+    durationSeconds: video.durationSeconds,
+    audioFileOffsetSeconds: video.audioFileOffsetSeconds,
+    capturedAt: video.capturedAt,
+  });
+  const chunkSize = created.chunkSize;
+  const totalChunks = created.totalChunks;
+  for (let index = 0; index < totalChunks; index += 1) {
+    const position = index * chunkSize;
+    const length = Math.min(chunkSize, byteLength - position);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const data = await FileSystem.readAsStringAsync(video.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+          position,
+          length,
+        });
+        await putNoteVideoChunk(noteId, created.id, index, data);
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+      }
+    }
+    if (lastError) throw lastError;
+  }
+  await completeNoteVideoUpload(noteId, created.id);
+}
+
+async function uploadAsides(noteId: string, asides: NoteAsideInput[] | undefined): Promise<void> {
+  if (!asides?.length) return;
+  await attachNoteAsides(noteId, asides);
+}
+
+async function uploadVideos(noteId: string, videos: NoteVideoInput[] | undefined): Promise<void> {
+  if (!videos?.length) return;
+  for (const video of videos) {
+    try {
+      await uploadOneVideo(noteId, video);
+    } catch (err) {
+      console.warn("[notes] video upload failed", video.filename, err);
+    }
+  }
+}
+
 async function finishUpload(
   session: PersistedUpload,
   onProgress: (patch: Partial<NoteUploadProgress>) => void,
@@ -215,8 +310,10 @@ async function finishUpload(
     const remote = await getNoteUploadSession(session.uploadId).catch(() => null);
     if (remote?.status === "completed" && remote.noteId) {
       await getAudioNote(remote.noteId).catch(() => null);
-      onProgress({ status: "completing", message: "Sending pictures" });
+      onProgress({ status: "completing", message: "Sending pictures and video" });
       await uploadStills(remote.noteId, session.stills);
+      await uploadVideos(remote.noteId, session.videos);
+      await uploadAsides(remote.noteId, session.asides);
       return remote.noteId;
     }
     if (remote?.status === "failed") {
@@ -228,8 +325,10 @@ async function finishUpload(
         posted = true;
         const noteId = finished.note?.id ?? finished.upload.noteId;
         if (noteId) {
-          onProgress({ status: "completing", message: "Sending pictures" });
+          onProgress({ status: "completing", message: "Sending pictures and video" });
           await uploadStills(noteId, session.stills);
+          await uploadVideos(noteId, session.videos);
+          await uploadAsides(noteId, session.asides);
           return noteId;
         }
         onProgress({ status: "completing", message: "Saving recording on your Mac" });
@@ -274,6 +373,9 @@ export const useNoteUpload = create<NoteUploadState>((set, get) => ({
     const filename = input.filename ?? "recording.m4a";
     const mimeType = input.mimeType ?? "audio/mp4";
     const byteLength = await fileSize(input.uri);
+    const expectedVideos = input.videos?.length ?? 0;
+    const expectedAsides = input.asides?.length ?? 0;
+    const durationMode = expectedVideos > 0 || expectedAsides > 0 ? "long" : input.durationMode;
     if (!shouldChunkNoteUpload(byteLength)) {
       const result = await createAudioNoteFromFile({
         uri: input.uri,
@@ -282,11 +384,18 @@ export const useNoteUpload = create<NoteUploadState>((set, get) => ({
         title: input.title,
         template: input.template,
         attendees: input.attendees,
+        projectId: input.projectId,
         durationSeconds: input.durationSeconds,
-        durationMode: input.durationMode,
+        durationMode,
+        expectedVideos,
+        expectedAsides,
       });
       const noteId = result.note?.id ?? result.job?.noteId;
-      if (noteId) await uploadStills(noteId, input.stills);
+      if (noteId) {
+        await uploadStills(noteId, input.stills);
+        await uploadVideos(noteId, input.videos);
+        await uploadAsides(noteId, input.asides);
+      }
       return { noteId, deferred: false };
     }
 
@@ -298,6 +407,9 @@ export const useNoteUpload = create<NoteUploadState>((set, get) => ({
       template: input.template,
       attendees: input.attendees,
       durationSeconds: input.durationSeconds,
+      expectedVideos,
+      expectedAsides,
+      projectId: input.projectId,
     });
     persisted = {
       ...input,

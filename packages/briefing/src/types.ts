@@ -5,9 +5,11 @@ import type { LaunchInfo } from "./launches.js";
 import type { MarketQuote } from "./markets.js";
 import type { NewsHeadline } from "./news.js";
 import type { BriefingAgendaEvent } from "./agenda.js";
+import type { FinanceDayPlan } from "./finance.js";
 import type { FitnessDayPlan } from "./fitness.js";
 import type { MedicineItem } from "./medicine.js";
 import type { BriefingModuleResult } from "./modules.js";
+import type { CommuteSnapshot } from "./commute.js";
 import type { WeatherData } from "./weather.js";
 
 export interface XIngestBriefingItem {
@@ -33,6 +35,9 @@ export interface BriefingData {
   dayKey: string;
   weather: WeatherData | null;
   weatherText: string | null;
+  /** Live drive to work or home, chosen by the commute switch time. */
+  commute?: CommuteSnapshot | null;
+  commuteText?: string | null;
   launches: LaunchInfo[];
   launchesText: string | null;
   markets: {
@@ -61,6 +66,9 @@ export interface BriefingData {
   /** Today's FitnessAlly meals and workouts. Omitted when the snapshot is missing or stale. */
   fitness?: FitnessDayPlan | null;
   fitnessText?: string | null;
+  /** Today's Helmsman bills, cards, debts, and payoff. Omitted when the snapshot is missing or stale. */
+  finance?: FinanceDayPlan | null;
+  financeText?: string | null;
   /** Untaken morning medicine, when that briefing section is on. */
   medicine?: MedicineItem[] | null;
   medicineText?: string | null;

@@ -4,6 +4,7 @@ import { hashBytes } from "../oip-local/hashing.js";
 import type { OipLocalMemoryProvider } from "../oip-local/provider.js";
 import { SCHEMA_ORG } from "../oip-local/schema-org.js";
 import type { MemoryRevision } from "../oip-local/schemas.js";
+import { projectMembership } from "../projects.js";
 import type { DocsChunk } from "./chunk.js";
 import { asString } from "./extract.js";
 import type { DocsLedgerEntry, DocsSource } from "./types.js";
@@ -37,39 +38,87 @@ function docsProvenance(opts: {
   };
 }
 
+/** Unique isPartOf list, collapsing a single id to a string. */
+export function partOfRefs(
+  ...ids: Array<string | string[] | undefined | null>
+): string | string[] | undefined {
+  const unique: string[] = [];
+  for (const id of ids) {
+    const list = Array.isArray(id) ? id : id ? [id] : [];
+    for (const item of list) {
+      if (item && !unique.includes(item)) unique.push(item);
+    }
+  }
+  if (!unique.length) return undefined;
+  return unique.length === 1 ? unique[0]! : unique;
+}
+
+export async function upsertNamedCollection(
+  provider: OipLocalMemoryProvider,
+  opts: {
+    name: string;
+    learnedAt: string;
+    entityClass?: string;
+    url?: string;
+    provenance?: Record<string, unknown>;
+    existingDid?: string;
+    projectIds?: string[];
+  },
+): Promise<MemoryRevision> {
+  const name = opts.name.trim();
+  const entityClass = opts.entityClass ?? "docs_folder";
+  const body = {
+    name,
+    text: name,
+    schemaType: SCHEMA_ORG.Collection,
+    schema: {
+      "@type": "Collection",
+      name,
+      ...(opts.url ? { url: opts.url } : {}),
+    },
+    alfred: { ...projectMembership(opts.projectIds), entityClass, visibility: "private" as const, confidence: 1 },
+    learnedAt: opts.learnedAt,
+    provenance: opts.provenance ?? {
+      sourceType: "upload_collection",
+      extractionMethod: "label_hub",
+      folderLabel: name,
+      learnedAt: opts.learnedAt,
+    },
+  };
+  if (opts.existingDid) {
+    return provider.updateRecord(opts.existingDid, body, { reindex: true });
+  }
+  const named = provider.sqlite.findByName(name, "Entity");
+  const hit = named.find((r) =>
+    /docs_folder|photo_album|collection|upload_collection/i.test(
+      `${r.schema_type ?? ""} ${r.search_text ?? ""}`,
+    ),
+  );
+  if (hit) {
+    return provider.updateRecord(hit.id, body, { reindex: true });
+  }
+  return provider.createRecord("Entity", body, undefined, { reindex: true });
+}
+
 export async function upsertFolderEntity(
   provider: OipLocalMemoryProvider,
   source: DocsSource,
   learnedAt: string,
   existingDid?: string,
 ): Promise<MemoryRevision> {
-  const body = {
+  return upsertNamedCollection(provider, {
     name: source.label,
-    text: source.label,
-    schemaType: SCHEMA_ORG.Collection,
-    schema: {
-      "@type": "Collection",
-      name: source.label,
-      url: `file://${source.path}`,
-    },
-    alfred: { entityClass: "docs_folder", visibility: "private" as const, confidence: 1 },
     learnedAt,
+    entityClass: "docs_folder",
+    url: `file://${source.path}`,
+    existingDid,
     provenance: docsProvenance({
       sourcePath: source.path,
       folderLabel: source.label,
       learnedAt,
       extractionMethod: "docs_folder_ingest",
     }),
-  };
-  if (existingDid) {
-    return provider.updateRecord(existingDid, body, { reindex: false });
-  }
-  const named = provider.sqlite.findByName(source.label, "Entity");
-  const hit = named.find((r) => /docs_folder|collection/i.test(`${r.schema_type ?? ""} ${r.search_text ?? ""}`));
-  if (hit) {
-    return provider.updateRecord(hit.id, body, { reindex: false });
-  }
-  return provider.createRecord("Entity", body, undefined, { reindex: false });
+  });
 }
 
 export async function writeDocsFileToOip(opts: {
@@ -85,16 +134,18 @@ export async function writeDocsFileToOip(opts: {
   learnedAt: string;
   previous?: DocsLedgerEntry;
   folderDid: string;
+  projectIds?: string[];
 }): Promise<DocsWriteResult> {
   const { provider, source, relPath, bytes, chunks, extracted, learnedAt, previous, folderDid } =
     opts;
+  const membership = projectMembership(opts.projectIds);
   const contentHash = hashBytes(bytes);
   const mimeType = opts.mimeType ?? "text/markdown";
   const artifact = await provider.putArtifactBytes(bytes, {
     mimeType,
     originalFilename: relPath.split("/").pop(),
     name: relPath,
-    reindex: false,
+    reindex: true,
   });
 
   const fileBody = {
@@ -106,7 +157,7 @@ export async function writeDocsFileToOip(opts: {
       name: relPath,
       encodingFormat: mimeType,
     },
-    alfred: { entityClass: "docs_file", visibility: "private" as const, confidence: 1 },
+    alfred: { ...membership,  entityClass: "docs_file", visibility: "private" as const, confidence: 1 },
     learnedAt,
     contentHash,
     originalFilename: relPath,
@@ -125,8 +176,8 @@ export async function writeDocsFileToOip(opts: {
     };
 
   const file = previous?.fileDid
-    ? await provider.updateRecord(previous.fileDid, fileBody, { reindex: false })
-    : await provider.createRecord("Entity", fileBody, undefined, { reindex: false });
+    ? await provider.updateRecord(previous.fileDid, fileBody, { reindex: true })
+    : await provider.createRecord("Entity", fileBody, undefined, { reindex: true });
 
   const sectionKeys: Record<string, string> = {};
   const prevSections = previous?.sectionKeys ?? {};
@@ -138,7 +189,7 @@ export async function writeDocsFileToOip(opts: {
       text: chunk.text,
       schemaType: SCHEMA_ORG.CreativeWork,
       schema: { "@type": "CreativeWork", name: chunk.title, text: chunk.text },
-      alfred: { visibility: "private" as const, confidence: 1, assertionType: "explicit" as const },
+      alfred: { ...membership,  visibility: "private" as const, confidence: 1, assertionType: "explicit" as const },
       learnedAt,
       provenance: docsProvenance({
         sourcePath: opts.absPath,
@@ -155,8 +206,8 @@ export async function writeDocsFileToOip(opts: {
     };
     const existingDid = prevSections[chunk.key];
     const rec = existingDid
-      ? await provider.updateRecord(existingDid, sectionBody, { reindex: false })
-      : await provider.createRecord("Observation", sectionBody, undefined, { reindex: false });
+      ? await provider.updateRecord(existingDid, sectionBody, { reindex: true })
+      : await provider.createRecord("Observation", sectionBody, undefined, { reindex: true });
     sectionKeys[chunk.key] = rec.id;
   }
 
@@ -168,7 +219,7 @@ export async function writeDocsFileToOip(opts: {
         text: "",
         name: `${relPath}#${key}`,
         supersedes: [did],
-        alfred: { visibility: "private" as const, confidence: 0 },
+        alfred: { ...membership,  visibility: "private" as const, confidence: 0 },
         provenance: docsProvenance({
           sourcePath: opts.absPath,
           relPath,
@@ -178,7 +229,7 @@ export async function writeDocsFileToOip(opts: {
           extractionMethod: "docs_heading_removed",
         }),
       },
-      { reindex: false },
+      { reindex: true },
     );
   }
 
@@ -210,7 +261,7 @@ export async function writeDocsFileToOip(opts: {
           text: [summary, quote ? `Quote: ${quote}` : ""].filter(Boolean).join("\n"),
           schemaType: SCHEMA_ORG.Thing,
           schema: { "@type": entityClass, name, description: summary },
-          alfred: {
+          alfred: { ...membership, 
             entityClass,
             visibility: "private" as const,
             confidence: 0.7,
@@ -232,7 +283,7 @@ export async function writeDocsFileToOip(opts: {
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       extractDids.push(rec.id);
       const tempId = asString(ent.tempId);
@@ -257,7 +308,7 @@ export async function writeDocsFileToOip(opts: {
           object,
           schemaType: SCHEMA_ORG.Thing,
           schema: { "@type": "Statement", name: predicate },
-          alfred: { visibility: "private" as const, confidence: 0.65, assertionType: "inferred" as const },
+          alfred: { ...membership,  visibility: "private" as const, confidence: 0.65, assertionType: "inferred" as const },
           learnedAt,
           provenance: docsProvenance({
             sourcePath: opts.absPath,
@@ -275,7 +326,7 @@ export async function writeDocsFileToOip(opts: {
           },
         },
         undefined,
-        { reindex: false },
+        { reindex: true },
       );
       extractDids.push(rec.id);
     }

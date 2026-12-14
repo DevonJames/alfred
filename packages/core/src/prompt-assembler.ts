@@ -63,6 +63,11 @@ export class PromptAssembler {
           "When the user asks to add a new section or category to the daily briefing, call add_briefing_module with their request. Do not invent the data yourself.",
         );
       }
+      if (caps.has("invalidate_briefing_cache")) {
+        guidance.push(
+          "When the user asks to invalidate, clear, flush, bust, or refresh the daily briefing cache, call invalidate_briefing_cache. Do not play the briefing unless they also asked to hear it.",
+        );
+      }
       if (caps.has("get_news_headlines")) {
         guidance.push(
           "When the user asks what's in the news, for headlines, or to catch them up on the news, call get_news_headlines immediately. Do not invent headlines. Prefer this over delegate_task.",

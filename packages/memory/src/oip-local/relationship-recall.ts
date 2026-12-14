@@ -58,10 +58,24 @@ function isSuperseded(rev: MemoryRevision | null | undefined): boolean {
   return Boolean(alfred.supersededBy);
 }
 
+const selfCache = new Map<string, { id: string; name: string; logicalId: string } | "miss">();
+
+export function clearSelfEntityCache(rootDir?: string): void {
+  if (rootDir) selfCache.delete(rootDir);
+  else selfCache.clear();
+}
+
 export async function findSelfEntity(
   deps: RelationshipRecallDeps,
 ): Promise<{ id: string; name: string; row: RecordRow } | null> {
   deps.sqlite.open();
+  const cached = selfCache.get(deps.sqlite.rootDir);
+  if (cached === "miss") return null;
+  if (cached) {
+    const row = deps.sqlite.getRecord(cached.id) ?? deps.sqlite.getRecord(cached.logicalId);
+    if (row) return { id: cached.id, name: cached.name, row };
+    selfCache.delete(deps.sqlite.rootDir);
+  }
   for (const row of deps.sqlite.listByType("Entity", 8000)) {
     const rev = await deps.packages.readCurrent(row.logical_id);
     if (isSuperseded(rev)) continue;
@@ -72,8 +86,11 @@ export async function findSelfEntity(
       row.name ||
       "User";
     if (name.startsWith("[superseded]")) continue;
-    return { id: asDid(row.id), name, row };
+    const id = asDid(row.id);
+    selfCache.set(deps.sqlite.rootDir, { id, name, logicalId: row.logical_id });
+    return { id, name, row };
   }
+  selfCache.set(deps.sqlite.rootDir, "miss");
   return null;
 }
 

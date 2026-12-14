@@ -514,6 +514,18 @@ export const ADD_BRIEFING_MODULE_TOOL = {
   },
 } as const;
 
+export const INVALIDATE_BRIEFING_CACHE_TOOL = {
+  name: "invalidate_briefing_cache",
+  description:
+    "Clear today's daily briefing cache so the next briefing rebuilds from live sources. " +
+    "Call when the user asks to invalidate, clear, flush, bust, or refresh the briefing cache. " +
+    "Do not play the briefing unless they also asked for it.",
+  parameters: {
+    type: "object",
+    properties: {},
+  },
+} as const;
+
 export const GET_HACKER_NEWS_TOOL = {
   name: "get_hacker_news",
   description:
@@ -535,9 +547,47 @@ export const GET_HACKER_NEWS_TOOL = {
 export const GET_FITNESS_PLAN_TOOL = {
   name: "get_fitness_plan",
   description:
-    "Read today's FitnessAlly meals and workouts. " +
-    "Call when the user asks what they are eating, what's for breakfast, lunch, or dinner, or what they are training today. " +
-    "Do not invent meals or workouts. If this returns that there is no plan, say so.",
+    "Read the whole FitnessAlly day: workouts, meals, pills, and the next embodiment practice. " +
+    "Call for a general 'what does today look like' question. " +
+    "For one workout, one meal, or the pills still due, use get_fitness_workout, get_fitness_meal, or get_fitness_medicine instead. " +
+    "Do not invent any of it.",
+  parameters: { type: "object", properties: {} },
+} as const;
+
+export const GET_FITNESS_WORKOUT_TOOL = {
+  name: "get_fitness_workout",
+  description:
+    "Say the workout scheduled today. " +
+    "Call when the user asks what workout they are doing, what they are training, or if they already trained. " +
+    "Do not invent a workout.",
+  parameters: { type: "object", properties: {} },
+} as const;
+
+export const GET_FITNESS_MEAL_TOOL = {
+  name: "get_fitness_meal",
+  description:
+    "Say the meal scheduled for one part of today. " +
+    "Call when the user asks what they are having for breakfast, lunch, dinner, or a snack. " +
+    "Do not invent a meal.",
+  parameters: {
+    type: "object",
+    properties: {
+      meal: {
+        type: "string",
+        enum: ["breakfast", "lunch", "dinner", "snack"],
+        description: "Which meal they asked about.",
+      },
+    },
+    required: ["meal"],
+  },
+} as const;
+
+export const GET_FITNESS_MEDICINE_TOOL = {
+  name: "get_fitness_medicine",
+  description:
+    "Say which pills and supplements are still due today, from the FitnessAlly plan. " +
+    "Call for 'what pills do I need to take', 'what supplements do I need to take', and 'what is still untaken'. " +
+    "Do not invent products.",
   parameters: { type: "object", properties: {} },
 } as const;
 
@@ -550,12 +600,33 @@ export const GET_FITNESS_FOCUS_TOOL = {
   parameters: { type: "object", properties: {} },
 } as const;
 
+export const GET_FINANCE_PLAN_TOOL = {
+  name: "get_finance_plan",
+  description:
+    "Read today's Helmsman bills, card minimums, other debts, and the payoff plan. " +
+    "Call when the user asks what is due, how to pay cards down, or for a debt strategy. " +
+    "Pay minimums, then extra dollars to the highest APR. Discuss another order from the returned figures. " +
+    "Do not invent balances. Do not write a new plan back into the books.",
+  parameters: { type: "object", properties: {} },
+} as const;
+
+export const GET_FINANCE_FOCUS_TOOL = {
+  name: "get_finance_focus",
+  description:
+    "Read the Helmsman charge, account, debt, budget, or payoff currently on the user's screen. " +
+    "Call before asking which charge. Answer from the card. " +
+    "When they ask to look a charge up on the web, call delegate_task with category browser and include the merchant, amount, and date from this card. " +
+    "Do not invent a merchant. Do not store the card as a memory.",
+  parameters: { type: "object", properties: {} },
+} as const;
+
 export const LOG_MEDICINE_TOOL = {
   name: "log_medicine",
   description:
     "Update today's medicine and supplement checklist. " +
-    "Call when the user says they took their pills or supplements, took everything except one, skipped or undid one, or asks what is still untaken. " +
-    "mode only marks the named items. mode all marks a period or the whole day. mode except marks everything in that scope except the named items. mode undo clears named items. mode status reads what is still untaken. " +
+    "Call when the user says they took their pills or supplements, took everything except one, or skipped or undid one. " +
+    "Do not call this for 'what pills do I need to take' or 'what supplements do I need to take'. Those questions are get_fitness_medicine. " +
+    "mode only marks the named items. mode all marks a period or the whole day. mode except marks everything in that scope except the named items. mode undo clears named items. " +
     "Do not invent products. If the result says a name is ambiguous, ask which one and do not guess.",
   parameters: {
     type: "object",

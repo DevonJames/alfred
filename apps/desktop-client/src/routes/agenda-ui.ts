@@ -24,6 +24,8 @@ import {
   setAgendaEar,
 } from "../lib/agenda-turn.js";
 import {
+  agendaBlocksTemporarilyDisabled,
+  applyAgendaBlocksUpdate,
   blockRunsOn,
   cleanAgendaBlock,
   loadAgendaBlocks,
@@ -245,31 +247,49 @@ agendaUiRouter.get("/settings", async (c) => {
 
 agendaUiRouter.get("/blocks", async (c) => {
   const file = await loadAgendaBlocks(profileId());
-  return c.json({ blocks: file.blocks });
+  return c.json({
+    blocks: file.blocks,
+    temporarilyDisabled: agendaBlocksTemporarilyDisabled(file),
+  });
 });
 
 agendaUiRouter.put("/blocks", async (c) => {
-  let body: { blocks?: unknown };
+  let body: { blocks?: unknown; temporarilyDisabled?: unknown };
   try {
-    body = (await c.req.json()) as { blocks?: unknown };
+    body = (await c.req.json()) as { blocks?: unknown; temporarilyDisabled?: unknown };
   } catch {
     return c.json({ error: "Invalid JSON" }, 400);
   }
-  if (!Array.isArray(body.blocks)) return c.json({ error: "Expected blocks" }, 400);
-  const blocks: AgendaTimeBlock[] = [];
-  for (const raw of body.blocks) {
-    const block = cleanAgendaBlock(raw);
-    if (!block) return c.json({ error: "Each block needs a name, a time range, and a calendar." }, 400);
-    blocks.push(block);
+  const hasBlocks = Array.isArray(body.blocks);
+  const hasFlag = typeof body.temporarilyDisabled === "boolean";
+  if (!hasBlocks && !hasFlag) {
+    return c.json({ error: "Expected blocks and/or temporarilyDisabled." }, 400);
   }
-  const known = new Set((await loadStandardPlan(profileId())).categories.map((category) => category.id));
-  const hosted = blocks.map((block) => ({
-    ...block,
-    categoryIds: block.categoryIds.filter((id) => known.has(id)),
-  }));
+  let hosted: AgendaTimeBlock[] | undefined;
+  if (hasBlocks) {
+    const blocks: AgendaTimeBlock[] = [];
+    for (const raw of body.blocks as unknown[]) {
+      const block = cleanAgendaBlock(raw);
+      if (!block) return c.json({ error: "Each block needs a name, a time range, and a calendar." }, 400);
+      blocks.push(block);
+    }
+    const known = new Set((await loadStandardPlan(profileId())).categories.map((category) => category.id));
+    hosted = blocks.map((block) => ({
+      ...block,
+      categoryIds: block.categoryIds.filter((id) => known.has(id)),
+    }));
+  }
   const existing = await loadAgendaBlocks(profileId());
-  await saveAgendaBlocks({ blocks: hosted, placed: existing.placed }, profileId());
-  return c.json({ ok: true, blocks: hosted });
+  const next = applyAgendaBlocksUpdate(existing, {
+    blocks: hosted,
+    temporarilyDisabled: hasFlag ? (body.temporarilyDisabled as boolean) : undefined,
+  });
+  await saveAgendaBlocks(next, profileId());
+  return c.json({
+    ok: true,
+    blocks: next.blocks,
+    temporarilyDisabled: agendaBlocksTemporarilyDisabled(next),
+  });
 });
 
 /** GET /agenda/standard-plan — setup wizard, then the editor. */

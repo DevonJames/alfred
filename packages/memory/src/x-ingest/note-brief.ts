@@ -146,6 +146,23 @@ ${draft.remainingNoteText || "(none)"}
 Current inventory (JSON):
 ${JSON.stringify({ scannedAt: draft.scannedAt, items: catalog }, null, 2)}
 `;
+  const { completeChatIfLocal } = await import("@alfred/provider-local");
+  try {
+    const local = await completeChatIfLocal({
+      messages: [
+        {
+          role: "system",
+          content:
+            "You maintain a durable briefing document for an Apple Notes ingest inbox. State only facts present in the inventory or previous document. Do not invent links, quotes, or claims.",
+        },
+        { role: "user", content: user },
+      ],
+      temperature: 0.2,
+    });
+    if (local !== undefined) return local;
+  } catch {
+    return undefined;
+  }
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -172,10 +189,11 @@ ${JSON.stringify({ scannedAt: draft.scannedAt, items: catalog }, null, 2)}
 }
 
 export async function defaultNoteBriefWriter(draft: NoteBriefDraft): Promise<string> {
+  const { isLocalOnly } = await import("@alfred/core");
   const key = process.env.OPENAI_API_KEY?.trim();
-  if (key) {
+  if (key || isLocalOnly()) {
     try {
-      const llm = await llmNoteBriefMarkdown(draft, key);
+      const llm = await llmNoteBriefMarkdown(draft, key || "");
       if (llm) return llm.endsWith("\n") ? llm : `${llm}\n`;
     } catch {
       /* fall through */
