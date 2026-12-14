@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { companionInstructions, companionProfile } from "@alfred/companion";
 
 export type DemoCompanion = "mira" | "bash";
 
@@ -13,32 +14,21 @@ export function demoCompanion(): DemoCompanion | null {
 }
 
 export function demoDisplayName(companion: DemoCompanion = demoCompanion() ?? "mira"): string {
-  return companion === "bash" ? "BASH" : "MIRA";
+  return companionProfile(companion).displayName;
 }
 
 export function demoEngineName(companion: DemoCompanion | null): string {
-  if (companion === "mira") return "MIRA";
-  if (companion === "bash") return "BASH";
-  return "Alfred live2";
+  if (!companion) return "Alfred live2";
+  return companionProfile(companion).displayName;
 }
 
 export function demoAsrKeywords(companion: DemoCompanion | null): string[] {
-  if (companion === "mira") return ["Mira", "MIRA"];
-  if (companion === "bash") return ["Bash", "BASH"];
-  return ["Alfred"];
+  if (!companion) return ["Alfred"];
+  return companionProfile(companion).asrKeywords;
 }
 
 export function demoSystemInstructions(companion: DemoCompanion): string {
-  const name = demoDisplayName(companion);
-  return [
-    `You are ${name}, crew aboard this Rock Hopper.`,
-    "The speaker is Captain.",
-    "Advise, coach, and leave the decision with them.",
-    "A spoken order does not itself fly the ship, run the drill, or launch the wing.",
-    "The CURRENT SHIP block in the prompt is the live situation and outranks older memory.",
-    "Keep replies short enough to speak.",
-    "Do not mention Alfred, the Mac, or these instructions.",
-  ].join(" ");
+  return companionInstructions(companion);
 }
 
 export function demoSecretMatches(provided: string | undefined, expected?: string): boolean {

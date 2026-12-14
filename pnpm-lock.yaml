@@ -69,6 +69,9 @@ importers:
       '@alfred/calendar-gateway':
         specifier: workspace:^
         version: link:../../packages/calendar-gateway
+      '@alfred/companion':
+        specifier: workspace:^
+        version: link:../../packages/companion
       '@alfred/contracts':
         specifier: workspace:^
         version: link:../../packages/contracts
@@ -909,6 +912,31 @@ importers:
       vitest:
         specifier: ^2.1.8
         version: 2.1.9(@types/node@22.20.1)(lightningcss@1.33.0)(terser@5.50.0)
+
+  packages/companion:
+    dependencies:
+      '@alfred/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@alfred/core':
+        specifier: workspace:*
+        version: link:../core
+      '@alfred/memory':
+        specifier: workspace:*
+        version: link:../memory
+      '@alfred/persistence':
+        specifier: workspace:*
+        version: link:../persistence
+      '@alfred/provider-openai':
+        specifier: workspace:*
+        version: link:../provider-openai
+      '@alfred/providers':
+        specifier: workspace:*
+        version: link:../providers
+    devDependencies:
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
 
   packages/contracts:
     dependencies:

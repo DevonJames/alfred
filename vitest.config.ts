@@ -6,6 +6,7 @@ const root = import.meta.dirname;
 export default defineConfig({
   resolve: {
     alias: {
+      "@alfred/companion": path.join(root, "packages/companion/src/index.ts"),
       "@alfred/contracts": path.join(root, "packages/contracts/src/index.ts"),
       "@alfred/core": path.join(root, "packages/core/src/index.ts"),
       "@alfred/persistence": path.join(root, "packages/persistence/src/index.ts"),
