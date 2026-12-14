@@ -67,4 +67,64 @@ describe("companion runtime", () => {
     const soul = await readFile(path.join(second.personaDir, "SOUL.md"), "utf8");
     expect(soul).toBe("custom soul\n");
   });
+
+  it("returns no command when the catalog is empty", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "alfred-companion-"));
+    const mira = await createCompanion({
+      profile: "mira",
+      dataDir,
+      llm: scriptedLlm('Hold the safe route.\n{"command":{"name":"set_course"}}'),
+    });
+    const reply = await mira.respond("Take us somewhere safe.");
+    expect(reply.command).toBeNull();
+    expect(reply.text).toBe("Hold the safe route.");
+    expect(await mira.say("Take us somewhere safe.")).toBe(reply.text);
+  });
+
+  it("chooses one offered command without speaking its name", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "alfred-companion-"));
+    const llm = scriptedLlm(
+      'Setting course for Vesta Dock.\n{"command":{"name":"set_course","args":{"destination":"Vesta Dock","secret":"no"}}}',
+    );
+    const mira = await createCompanion({ profile: "mira", dataDir, llm });
+    mira.setSituation("Fuel is low.");
+    mira.setCommands([
+      { name: "set_course", description: "Set the autopilot course.", args: ["destination"] },
+    ]);
+    const reply = await mira.respond("Plot the safe route to Vesta Dock.");
+    expect(reply.command).toEqual({ name: "set_course", args: { destination: "Vesta Dock" } });
+    expect(reply.text).toBe("Setting course for Vesta Dock.");
+    expect(reply.text).not.toContain("set_course");
+    const prompt = llm.last?.messages.map((message) => message.content).join("\n") ?? "";
+    expect(prompt).toContain("CURRENT SHIP");
+    expect(prompt).toContain("set_course");
+    expect(await mira.say("Plot the safe route to Vesta Dock.")).toBe(reply.text);
+  });
+
+  it("leaves the command empty when the captain is only chatting", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "alfred-companion-"));
+    const mira = await createCompanion({
+      profile: "mira",
+      dataDir,
+      llm: scriptedLlm('The lane is quiet.\n{"command":null}'),
+    });
+    mira.setCommands([{ name: "set_course", description: "Set the autopilot course.", args: ["destination"] }]);
+    const reply = await mira.respond("How does the lane look?");
+    expect(reply.command).toBeNull();
+    expect(reply.text).toBe("The lane is quiet.");
+  });
+
+  it("drops a command the game did not offer", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "alfred-companion-"));
+    const mira = await createCompanion({
+      profile: "mira",
+      dataDir,
+      llm: scriptedLlm('I can hold here.\n{"command":{"name":"launch_wing"}}'),
+    });
+    mira.setCommands([{ name: "set_course", description: "Set the autopilot course." }]);
+    const reply = await mira.respond("Fire everything.");
+    expect(reply.command).toBeNull();
+    expect(reply.text).toBe("I can hold here.");
+    expect(reply.text).not.toContain("launch_wing");
+  });
 });

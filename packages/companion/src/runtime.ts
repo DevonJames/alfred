@@ -20,6 +20,12 @@ import { createInMemoryPersistence } from "@alfred/persistence";
 import { OpenAiResponsesLLMProvider } from "@alfred/provider-openai";
 import { FakeSTTProvider, FakeTTSProvider, ProviderRegistry } from "@alfred/providers";
 import {
+  formatCommandCatalog,
+  takeCommandChoice,
+  type CompanionCommandOffer,
+  type CompanionReply,
+} from "./commands.js";
+import {
   companionProfile,
   type CompanionId,
   type CompanionProfile,
@@ -58,6 +64,10 @@ export interface Companion {
   voiceId?: string;
   setSituation(snapshot: string): void;
   situation(): string | undefined;
+  /** Replace the command catalog. An empty list means respond().command is always null. */
+  setCommands(commands: CompanionCommandOffer[]): void;
+  /** Spoken line, plus at most one command chosen from the current catalog. */
+  respond(text: string): Promise<CompanionReply>;
   say(text: string): Promise<string>;
   search(text: string, limit?: number): Promise<CompanionHit[]>;
   remember(text: string, name?: string): Promise<void>;
@@ -122,6 +132,21 @@ export async function createCompanion(options: CreateCompanionOptions): Promise<
   await session.start();
 
   let situation = "";
+  let commands: CompanionCommandOffer[] = [];
+
+  async function respond(text: string): Promise<CompanionReply> {
+    const heard = text.trim();
+    if (!heard) return { text: "", command: null };
+    let reply = "";
+    await session.handleUserUtterance({
+      text: heard,
+      extraSystem: turnContext(situation, commands),
+      onToken: (delta) => {
+        reply += delta;
+      },
+    });
+    return takeCommandChoice(reply, commands);
+  }
 
   return {
     profile,
@@ -135,18 +160,16 @@ export async function createCompanion(options: CreateCompanionOptions): Promise<
     situation() {
       return situation || undefined;
     },
-    async say(text: string) {
-      const heard = text.trim();
-      if (!heard) return "";
-      let reply = "";
-      await session.handleUserUtterance({
-        text: heard,
-        extraSystem: situation ? `CURRENT SHIP\n${situation}` : undefined,
-        onToken: (delta) => {
-          reply += delta;
-        },
-      });
-      return reply.trim();
+    setCommands(next: CompanionCommandOffer[]) {
+      commands = next.map((offer) => ({
+        name: offer.name,
+        description: offer.description,
+        args: offer.args ? [...offer.args] : undefined,
+      }));
+    },
+    respond,
+    say(text: string) {
+      return respond(text).then((reply) => reply.text);
     },
     async search(text: string, limit = 5) {
       const result = await memory.retrieve({ text, profileId: profile.id, limit });
@@ -191,6 +214,13 @@ async function seedPersona(dir: string, profile: CompanionProfile): Promise<void
 async function writeIfMissing(file: string, contents: string): Promise<void> {
   if (existsSync(file)) return;
   await writeFile(file, contents, "utf8");
+}
+
+function turnContext(situation: string, commands: readonly CompanionCommandOffer[]): string | undefined {
+  const parts: string[] = [];
+  if (situation) parts.push(`CURRENT SHIP\n${situation}`);
+  if (commands.length) parts.push(formatCommandCatalog(commands));
+  return parts.length ? parts.join("\n\n") : undefined;
 }
 
 function openAiLlm(apiKey: string | undefined): LLMProvider {
